@@ -15,8 +15,9 @@ Reference inspiration: [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop).
 ## Environment Notes
 
 - Primary target: macOS (Apple Silicon `arm64`).
-- Built and verified with `iyi 0.22.0` (`iyi check itop.iyi`, `iyi test`, `iyi build --release -o bin/itop itop.iyi`).
+- Built and verified with `iyi 0.22.0` (`iyi fmt --check itop.iyi src/ tests/`, `iyi check itop.iyi`, `iyi vet itop.iyi`, `iyi test`, `iyi build --release -o bin/itop itop.iyi`).
 - On Apple Silicon, `proc_taskallinfo`'s `pti_total_user` and `pti_total_system` are Mach absolute ticks, so always scale them using `mach_timebase_info`.
+- `History.push` compacts older snapshots to keep 1-hour RAM bounded while preserving the full live snapshot.
 
 ## Architectural Boundaries
 
