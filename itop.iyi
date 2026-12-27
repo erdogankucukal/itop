@@ -6,7 +6,7 @@ import src/core/snapshot::{ProcInfo, Snapshot, format_bytes}
 import src/core/history::{History, SORT_CPU, SORT_GROWTH, SORT_MEM}
 import src/sys/darwin::{Collector, find_file_owners, find_port_owners, read_key, send_signal, sleep_ms}
 import src/ui/themes::{theme_at, theme_count}
-import src/ui/render::{DiffRenderer, UiState, build_frame, resolve_selected_index, visible_procs}
+import src/ui/render::{DiffRenderer, UiState, build_frame, find_proc_by_pid, resolve_selected_index, visible_procs}
 
 SIGTERM = 15
 SIGSTOP = 17
@@ -91,15 +91,11 @@ def move_selection(active_snap : Snapshot, state : UiState, delta : Int32) : Voi
 end
 
 def current_target(active_snap : Snapshot, state : UiState) : ProcInfo | ::Nil
+  if state.selected_pid > 0
+    return find_proc_by_pid(active_snap.procs, state.selected_pid)
+  end
   vis = visible_procs(active_snap, state)
   return nil if vis.empty?
-  if state.selected_pid > 0
-    i = 0
-    while i < vis.size
-      return vis[i] if vis[i].pid == state.selected_pid
-      i = i + 1
-    end
-  end
   idx = resolve_selected_index(vis, state)
   (idx >= 0 && idx < vis.size) ? vis[idx] : nil
 end
@@ -151,7 +147,7 @@ def run_interactive : Void
       if !active_snap.nil?
         rows, cols = Term.size || {36, 120}
         lines = build_frame(active_snap, history, state, rows, cols)
-        renderer.draw(lines)
+        renderer.draw(lines, rows, cols)
       end
 
       key = read_key(120)
@@ -176,16 +172,19 @@ def run_interactive : Void
             state.filter_mode = false
             state.filter_query = ""
             state.selected_idx = 0
+            state.selected_pid = -1
           elsif key == "\r" || key == "\n"
             state.filter_mode = false
           elsif key == "\x7f" || key == "\b"
             if state.filter_query.size > 0
               state.filter_query = state.filter_query[0, state.filter_query.size - 1]
               state.selected_idx = 0
+              state.selected_pid = -1
             end
           elsif key.size == 1 && key[0] >= ' '
             state.filter_query = state.filter_query + key
             state.selected_idx = 0
+            state.selected_pid = -1
           end
         elsif state.port_mode
           if key == "\e"
@@ -293,7 +292,10 @@ def run_interactive : Void
           elsif key == "e" || key == "E"
             state.tree_mode = !state.tree_mode
             state.show_events = false
+            state.search_title = ""
+            state.search_results = Array(ProcInfo).new
             state.selected_idx = 0
+            state.selected_pid = -1
           elsif key == "a" || key == "A"
             state.show_events = !state.show_events
             state.search_title = ""
@@ -340,6 +342,7 @@ def run_interactive : Void
             elsif !state.filter_query.empty?
               state.filter_query = ""
               state.selected_idx = 0
+              state.selected_pid = -1
             end
             state.status_msg = ""
           end

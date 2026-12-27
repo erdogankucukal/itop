@@ -75,17 +75,29 @@ end
 # emits terminal escape sequences for rows that actually changed.
 pub class DiffRenderer
   @prev_lines : Array(String)
+  @last_rows : Int32
+  @last_cols : Int32
 
   def initialize
     @prev_lines = Array(String).new
+    @last_rows = 0
+    @last_cols = 0
   end
 
   pub def invalidate : Void
     @prev_lines = Array(String).new
   end
 
-  pub def draw(lines : Array(String)) : Void
+  pub def draw(lines : Array(String), rows : Int32 = 0, cols : Int32 = 0) : Void
     buf = ""
+    if rows > 0 && cols > 0 && (@last_rows != rows || @last_cols != cols)
+      if @last_rows != 0 || @last_cols != 0
+        buf = "\e[2J"
+        @prev_lines = Array(String).new
+      end
+      @last_rows = rows
+      @last_cols = cols
+    end
     i = 0
     while i < lines.size
       line = lines[i]
@@ -124,7 +136,7 @@ pub def resolve_selected_index(vis : Array(ProcInfo), state : UiState) : Int32
   clamp_sel(state.selected_idx, vis.size)
 end
 
-def find_proc_by_pid(procs : Array(ProcInfo), pid : Int32) : ProcInfo | ::Nil
+pub def find_proc_by_pid(procs : Array(ProcInfo), pid : Int32) : ProcInfo | ::Nil
   return nil if pid <= 0
   i = 0
   while i < procs.size
@@ -181,7 +193,7 @@ pub def build_frame(
     i = i + 1
   end
 
-  left_lines = side_w > 0 ? build_side_panels(snap, history, theme, side_w, bottom_h) : Array(String).new
+  left_lines = side_w > 0 ? build_side_panels(snap, history, state, theme, side_w, bottom_h) : Array(String).new
   right_lines = build_processes_panel(snap, history, state, theme, w - side_w, bottom_h)
 
   i = 0
@@ -224,7 +236,8 @@ def build_cpu_panel(
     cpu_vals.push(history.samples[i].cpu.total_pct)
     i = i + 1
   end
-  plot = braille_graph(cpu_vals, graph_w, tall - 1, theme)
+  tt_mark = state.time_travel? ? mark_col(history.size, state.time_travel_idx, graph_w) : -1
+  plot = braille_graph(cpu_vals, graph_w, tall - 1, theme, tt_mark)
 
   pe_info = if cpu.p_core_count > 0 || cpu.e_core_count > 0
               "  #{theme.dim}P #{RESET}#{theme.load_pen(cpu.p_core_pct)}#{format_one_decimal(cpu.p_core_pct)}%#{RESET}  #{theme.dim}E #{RESET}#{theme.load_pen(cpu.e_core_pct)}#{format_one_decimal(cpu.e_core_pct)}%#{RESET}"
@@ -336,6 +349,7 @@ end
 def build_side_panels(
   snap : Snapshot,
   history : History,
+  state : UiState,
   theme : Theme,
   width : Int32,
   height : Int32,
@@ -382,7 +396,8 @@ def build_side_panels(
       mem_vals.push(history.samples[i].mem.used_pct)
       i = i + 1
     end
-    mplot = braille_graph(mem_vals, inner, mem_graph_h, theme)
+    m_mark = state.time_travel? ? mark_col(history.size, state.time_travel_idx, inner) : -1
+    mplot = braille_graph(mem_vals, inner, mem_graph_h, theme, m_mark)
     i = 0
     while i < mplot.size
       mem_body.push(mplot[i])
@@ -420,7 +435,8 @@ def build_side_panels(
         net_vals.push((history.samples[i].net.total_rate / max_rate) * 100.0)
         i = i + 1
       end
-      nplot = braille_graph(net_vals, inner, net_graph_h, theme)
+      n_mark = state.time_travel? ? mark_col(history.size, state.time_travel_idx, inner) : -1
+      nplot = braille_graph(net_vals, inner, net_graph_h, theme, n_mark)
       i = 0
       while i < nplot.size
         net_body.push(nplot[i])
@@ -673,7 +689,11 @@ def build_processes_panel(
       body.push("#{theme.dim}Actions: #{theme.text}x#{theme.dim} SIGTERM   #{theme.text}s#{theme.dim} SIGSTOP   #{theme.text}r#{theme.dim} SIGCONT   #{theme.text}Esc#{theme.dim} close#{RESET}")
     else
       if state.selected_pid > 0
-        body.push("#{theme.warn}Process PID #{state.selected_pid} is no longer running.#{RESET}")
+        if state.time_travel?
+          body.push("#{theme.warn}PID #{state.selected_pid} not in this historical snapshot.#{RESET}")
+        else
+          body.push("#{theme.warn}Process PID #{state.selected_pid} is no longer running.#{RESET}")
+        end
       else
         body.push("#{theme.dim}No process selected.#{RESET}")
       end
@@ -775,7 +795,15 @@ def render_meter(percent : Float64, width : Int32, theme : Theme) : String
   buf + RESET
 end
 
-def braille_graph(values : Array(Float64), width : Int32, height : Int32, theme : Theme) : Array(String)
+def mark_col(sample_count : Int32, idx : Int32, width : Int32) : Int32
+  return -1 if sample_count <= 0 || idx < 0 || idx >= sample_count || width <= 0
+  start = sample_count - width * 2
+  col = (idx - start) // 2
+  return -1 if col < 0 || col >= width
+  col
+end
+
+def braille_graph(values : Array(Float64), width : Int32, height : Int32, theme : Theme, mark : Int32 = -1) : Array(String)
   rows = Array(String).new
   return rows if width <= 0 || height <= 0
   steps = height * 4
@@ -789,7 +817,12 @@ def braille_graph(values : Array(Float64), width : Int32, height : Int32, theme 
     while col < width
       left_l = val_level(values, start + col * 2, steps) - base
       right_l = val_level(values, start + col * 2 + 1, steps) - base
-      line = line + braille_char(clamp_dots(left_l), clamp_dots(right_l))
+      ch = braille_char(clamp_dots(left_l), clamp_dots(right_l))
+      if col == mark
+        line = line + RESET + BOLD + theme.text + (ch == " " ? "│" : ch) + RESET + pen
+      else
+        line = line + ch
+      end
       col = col + 1
     end
     rows.push(pen + line + RESET)
