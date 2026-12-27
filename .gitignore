@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# iyi build artifacts
+*.iyimod
+bin/
+dist/
+build/
+.iyi-cache/
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*~

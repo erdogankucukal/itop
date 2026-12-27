@@ -1,0 +1,306 @@
+module src/core/snapshot
+
+pub struct ProcInfo
+  getter pid : Int32
+  getter name : String
+  getter cpu_pct : Float64
+  getter rss_bytes : UInt64
+  getter rss_delta_bytes : Int64
+  getter threads : Int32
+  getter cpu_time_ns : UInt64
+  getter ppid : Int32
+
+  def initialize(
+    @pid : Int32,
+    @name : String,
+    @cpu_pct : Float64,
+    @rss_bytes : UInt64,
+    @rss_delta_bytes : Int64,
+    @threads : Int32,
+    @cpu_time_ns : UInt64,
+    @ppid : Int32 = 0,
+  )
+  end
+end
+
+pub struct CpuMetrics
+  getter total_pct : Float64
+  getter user_pct : Float64
+  getter sys_pct : Float64
+  getter idle_pct : Float64
+  getter core_count : Int32
+  getter p_core_count : Int32
+  getter e_core_count : Int32
+  getter p_core_pct : Float64
+  getter e_core_pct : Float64
+  getter core_pcts : Array(Float64)
+
+  def initialize(
+    @total_pct : Float64,
+    @user_pct : Float64,
+    @sys_pct : Float64,
+    @idle_pct : Float64,
+    @core_count : Int32,
+    @p_core_count : Int32 = 0,
+    @e_core_count : Int32 = 0,
+    @p_core_pct : Float64 = 0.0,
+    @e_core_pct : Float64 = 0.0,
+    @core_pcts : Array(Float64) = Array(Float64).new,
+  )
+  end
+end
+
+pub struct GpuMetrics
+  getter name : String
+  getter util_pct : Float64
+  getter renderer_pct : Float64
+  getter tiler_pct : Float64
+  getter mem_used_bytes : UInt64
+  getter mem_alloc_bytes : UInt64
+  getter available : Bool
+
+  def initialize(
+    @name : String = "",
+    @util_pct : Float64 = 0.0,
+    @renderer_pct : Float64 = 0.0,
+    @tiler_pct : Float64 = 0.0,
+    @mem_used_bytes : UInt64 = 0_u64,
+    @mem_alloc_bytes : UInt64 = 0_u64,
+    @available : Bool = false,
+  )
+  end
+end
+
+pub struct MemMetrics
+  getter total_bytes : UInt64
+  getter used_bytes : UInt64
+  getter active_bytes : UInt64
+  getter wired_bytes : UInt64
+  getter compressed_bytes : UInt64
+  getter free_bytes : UInt64
+
+  def initialize(
+    @total_bytes : UInt64,
+    @used_bytes : UInt64,
+    @active_bytes : UInt64,
+    @wired_bytes : UInt64,
+    @compressed_bytes : UInt64,
+    @free_bytes : UInt64,
+  )
+  end
+
+  def used_pct : Float64
+    return 0.0 if @total_bytes == 0_u64
+    (@used_bytes.to_f64 / @total_bytes.to_f64) * 100.0
+  end
+end
+
+pub struct DiskMetrics
+  getter total_bytes : UInt64
+  getter used_bytes : UInt64
+  getter free_bytes : UInt64
+  getter read_bytes_per_s : Float64
+  getter write_bytes_per_s : Float64
+
+  def initialize(
+    @total_bytes : UInt64,
+    @used_bytes : UInt64,
+    @free_bytes : UInt64,
+    @read_bytes_per_s : Float64 = 0.0,
+    @write_bytes_per_s : Float64 = 0.0,
+  )
+  end
+
+  def used_pct : Float64
+    return 0.0 if @total_bytes == 0_u64
+    (@used_bytes.to_f64 / @total_bytes.to_f64) * 100.0
+  end
+end
+
+pub struct BatteryMetrics
+  getter percent : Int32
+  getter charging : Bool
+  getter minutes_left : Int32
+  getter power_watts : Float64
+  getter available : Bool
+
+  def initialize(
+    @percent : Int32 = 0,
+    @charging : Bool = false,
+    @minutes_left : Int32 = 0,
+    @power_watts : Float64 = 0.0,
+    @available : Bool = false,
+  )
+  end
+end
+
+pub struct NetMetrics
+  getter rx_bytes_per_s : Float64
+  getter tx_bytes_per_s : Float64
+  getter rx_total_bytes : UInt64
+  getter tx_total_bytes : UInt64
+
+  def initialize(
+    @rx_bytes_per_s : Float64,
+    @tx_bytes_per_s : Float64,
+    @rx_total_bytes : UInt64,
+    @tx_total_bytes : UInt64,
+  )
+  end
+
+  def total_rate : Float64
+    @rx_bytes_per_s + @tx_bytes_per_s
+  end
+end
+
+pub struct ProcEvent
+  getter timestamp_s : Int64
+  getter kind : String
+  getter pid : Int32
+  getter name : String
+
+  def initialize(
+    @timestamp_s : Int64,
+    @kind : String,
+    @pid : Int32,
+    @name : String,
+  )
+  end
+end
+
+pub struct Snapshot
+  getter timestamp_s : Int64
+  getter uptime_s : Int64
+  getter hostname : String
+  getter cpu_brand : String
+  getter load1 : Float64
+  getter load5 : Float64
+  getter load15 : Float64
+  getter cpu : CpuMetrics
+  getter gpu : GpuMetrics
+  getter battery : BatteryMetrics
+  getter mem : MemMetrics
+  getter disk : DiskMetrics
+  getter net : NetMetrics
+  getter procs : Array(ProcInfo)
+
+  def initialize(
+    @timestamp_s : Int64,
+    @uptime_s : Int64,
+    @hostname : String,
+    @cpu_brand : String,
+    @load1 : Float64,
+    @load5 : Float64,
+    @load15 : Float64,
+    @cpu : CpuMetrics,
+    @mem : MemMetrics,
+    @disk : DiskMetrics,
+    @net : NetMetrics,
+    @procs : Array(ProcInfo),
+    @gpu : GpuMetrics = GpuMetrics.new,
+    @battery : BatteryMetrics = BatteryMetrics.new,
+  )
+  end
+end
+
+pub def format_bytes(bytes : UInt64) : String
+  kib = 1024.0
+  mib = kib * 1024.0
+  gib = mib * 1024.0
+  val = bytes.to_f64
+  if val >= gib
+    format_one_decimal(val / gib) + "G"
+  elsif val >= mib
+    format_one_decimal(val / mib) + "M"
+  elsif val >= kib
+    format_one_decimal(val / kib) + "K"
+  else
+    "#{bytes}B"
+  end
+end
+
+pub def format_rate(bytes_per_s : Float64) : String
+  val = bytes_per_s < 0.0 ? 0.0 : bytes_per_s
+  format_bytes(val.round.to_u64) + "/s"
+end
+
+pub def format_signed_bytes(delta : Int64) : String
+  if delta == 0_i64
+    "0B"
+  elsif delta > 0_i64
+    "+" + format_bytes(delta.to_u64)
+  else
+    abs_val = (0_i64 - delta).to_u64
+    "-" + format_bytes(abs_val)
+  end
+end
+
+pub def format_one_decimal(value : Float64) : String
+  scaled = (value * 10.0).round.to_i64
+  if scaled < 0_i64
+    abs_s = 0_i64 - scaled
+    whole = abs_s // 10_i64
+    frac = abs_s % 10_i64
+    "-#{whole}.#{frac}"
+  else
+    whole = scaled // 10_i64
+    frac = scaled % 10_i64
+    "#{whole}.#{frac}"
+  end
+end
+
+pub def format_two_decimals(value : Float64) : String
+  scaled = (value * 100.0).round.to_i64
+  if scaled < 0_i64
+    scaled = 0_i64
+  end
+  whole = scaled // 100_i64
+  frac = scaled % 100_i64
+  if frac < 10_i64
+    "#{whole}.0#{frac}"
+  else
+    "#{whole}.#{frac}"
+  end
+end
+
+pub def format_uptime(seconds : Int64) : String
+  s = seconds < 0_i64 ? 0_i64 : seconds
+  days = s // 86400_i64
+  hours = (s % 86400_i64) // 3600_i64
+  mins = (s % 3600_i64) // 60_i64
+  if days > 0_i64
+    "#{days}d #{hours}h #{mins}m"
+  elsif hours > 0_i64
+    "#{hours}h #{mins}m"
+  else
+    "#{mins}m"
+  end
+end
+
+pub def pad_right(text : String, width : Int32) : String
+  len = text.size
+  if len >= width
+    return text[0, width]
+  end
+  buf = text
+  i = len
+  while i < width
+    buf = buf + " "
+    i = i + 1
+  end
+  buf
+end
+
+pub def pad_left(text : String, width : Int32) : String
+  len = text.size
+  if len >= width
+    return text
+  end
+  buf = ""
+  i = len
+  while i < width
+    buf = buf + " "
+    i = i + 1
+  end
+  buf + text
+end

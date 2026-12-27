@@ -1,0 +1,878 @@
+module src/ui/render
+
+import src/core/snapshot::{BatteryMetrics, ProcInfo, Snapshot, format_bytes, format_one_decimal, format_rate, format_signed_bytes, format_two_decimals, format_uptime, pad_left, pad_right}
+import src/core/history::{History, TreeRow, build_proc_tree, filter_procs, sort_mode_label, sort_procs}
+import src/ui/themes::{BOLD, RESET, Theme, theme_at}
+
+# Minimum width to show the side panels beside the process table (matches wtop)
+SIDE_FROM = 84
+
+pub class UiState
+  property sort_mode : Int32
+  property theme_idx : Int32
+  property time_travel_idx : Int32 # -1 means live
+  property paused : Bool
+  property selected_idx : Int32
+  property scroll_offset : Int32
+  property tree_mode : Bool
+  property show_events : Bool
+  property show_details : Bool
+  property filter_mode : Bool
+  property filter_query : String
+  property port_mode : Bool
+  property port_input : String
+  property file_mode : Bool
+  property file_input : String
+  property confirm_pid : Int32
+  property confirm_name : String
+  property confirm_sig : Int32
+  property confirm_label : String
+  property search_title : String
+  property search_results : Array(ProcInfo)
+  property status_msg : String
+
+  def initialize
+    @sort_mode = 0
+    @theme_idx = 0
+    @time_travel_idx = -1
+    @paused = false
+    @selected_idx = 0
+    @scroll_offset = 0
+    @tree_mode = false
+    @show_events = false
+    @show_details = false
+    @filter_mode = false
+    @filter_query = ""
+    @port_mode = false
+    @port_input = ""
+    @file_mode = false
+    @file_input = ""
+    @confirm_pid = -1
+    @confirm_name = ""
+    @confirm_sig = 0
+    @confirm_label = ""
+    @search_title = ""
+    @search_results = Array(ProcInfo).new
+    @status_msg = ""
+  end
+
+  def time_travel? : Bool
+    @time_travel_idx >= 0
+  end
+
+  def has_search_results? : Bool
+    !@search_title.empty?
+  end
+
+  def confirm_action? : Bool
+    @confirm_pid > 0
+  end
+end
+
+# Diff-based renderer: compares each line with the previous frame and only
+# emits terminal escape sequences for rows that actually changed.
+pub class DiffRenderer
+  @prev_lines : Array(String)
+
+  def initialize
+    @prev_lines = Array(String).new
+  end
+
+  pub def invalidate : Void
+    @prev_lines = Array(String).new
+  end
+
+  pub def draw(lines : Array(String)) : Void
+    buf = ""
+    i = 0
+    while i < lines.size
+      line = lines[i]
+      changed = i >= @prev_lines.size || @prev_lines[i] != line
+      if changed
+        buf = buf + "\e[#{i + 1};1H\e[2K" + line
+      end
+      i = i + 1
+    end
+
+    if @prev_lines.size > lines.size
+      i = lines.size
+      while i < @prev_lines.size
+        buf = buf + "\e[#{i + 1};1H\e[2K"
+        i = i + 1
+      end
+    end
+
+    if !buf.empty?
+      print(buf)
+      STDOUT.flush
+    end
+    @prev_lines = lines
+  end
+end
+
+pub def visible_procs(snap : Snapshot, state : UiState) : Array(ProcInfo)
+  filtered = filter_procs(snap.procs, state.filter_query)
+  if state.tree_mode
+    tree = build_proc_tree(filtered)
+    out_list = Array(ProcInfo).new
+    i = 0
+    while i < tree.size
+      out_list.push(tree[i].proc)
+      i = i + 1
+    end
+    out_list
+  else
+    sort_procs(filtered, state.sort_mode)
+  end
+end
+
+pub def build_frame(
+  snap : Snapshot,
+  history : History,
+  state : UiState,
+  rows : Int32,
+  cols : Int32,
+) : Array(String)
+  theme = theme_at(state.theme_idx)
+  w = cols < 60 ? 60 : cols
+  h = rows < 18 ? 18 : rows
+
+  top_h = (h * 33) // 100
+  top_h = 7 if top_h < 7
+  bottom_h = h - top_h - 1
+
+  side_w = 0
+  if w >= SIDE_FROM
+    side_w = (w * 30) // 100
+    side_w = 34 if side_w < 34
+    side_w = 46 if side_w > 46
+  end
+
+  lines = Array(String).new
+
+  cpu_lines = build_cpu_panel(snap, history, state, theme, w, top_h)
+  i = 0
+  while i < cpu_lines.size
+    lines.push(cpu_lines[i])
+    i = i + 1
+  end
+
+  left_lines = side_w > 0 ? build_side_panels(snap, history, theme, side_w, bottom_h) : Array(String).new
+  right_lines = build_processes_panel(snap, history, state, theme, w - side_w, bottom_h)
+
+  i = 0
+  while i < bottom_h
+    r_line = i < right_lines.size ? right_lines[i] : repeat(" ", w - side_w)
+    if side_w > 0
+      l_line = i < left_lines.size ? left_lines[i] : repeat(" ", side_w)
+      lines.push(l_line + r_line)
+    else
+      lines.push(r_line)
+    end
+    i = i + 1
+  end
+
+  lines.push(build_footer(state, theme, w))
+  lines
+end
+
+# ── CPU Panel ───────────────────────────────────────────────────────
+def build_cpu_panel(
+  snap : Snapshot,
+  history : History,
+  state : UiState,
+  theme : Theme,
+  width : Int32,
+  height : Int32,
+) : Array(String)
+  inner = width - 2
+  tall = height - 2
+  cpu = snap.cpu
+
+  core_rows = build_core_lines(cpu.core_pcts, tall, inner // 2, theme)
+  core_w = core_rows.empty? ? 0 : visible_len(core_rows[0]) + 1
+  graph_w = inner - core_w
+  graph_w = 12 if graph_w < 12
+
+  cpu_vals = Array(Float64).new
+  i = 0
+  while i < history.samples.size
+    cpu_vals.push(history.samples[i].cpu.total_pct)
+    i = i + 1
+  end
+  plot = braille_graph(cpu_vals, graph_w, tall - 1, theme)
+
+  pe_info = if cpu.p_core_count > 0 || cpu.e_core_count > 0
+              "  #{theme.dim}P #{RESET}#{theme.load_pen(cpu.p_core_pct)}#{format_one_decimal(cpu.p_core_pct)}%#{RESET}  #{theme.dim}E #{RESET}#{theme.load_pen(cpu.e_core_pct)}#{format_one_decimal(cpu.e_core_pct)}%#{RESET}"
+            else
+              ""
+            end
+  pwr_info = if snap.battery.available && snap.battery.power_watts > 0.0
+               "  #{theme.dim}#{format_one_decimal(snap.battery.power_watts)}W#{RESET}"
+             else
+               ""
+             end
+  left_hdr = "#{BOLD}#{theme.load_pen(cpu.total_pct)}#{format_one_decimal(cpu.total_pct)}%#{RESET}" +
+             "  #{theme.dim}usr #{format_one_decimal(cpu.user_pct)}% sys #{format_one_decimal(cpu.sys_pct)}%#{RESET}" +
+             pe_info + pwr_info
+  right_hdr = "#{theme.dim}#{snap.procs.size} procs  load #{format_two_decimals(snap.load1)}#{RESET}"
+
+  border_color = (state.time_travel? || state.paused) ? theme.warn : theme.cpu
+  bat_text = battery_note(snap.battery)
+  note = if state.time_travel?
+           age_s = history.size - 1 - state.time_travel_idx
+           age_s = 0 if age_s < 0
+           "PAST -#{age_s}s"
+         elsif state.paused
+           "PAUSED"
+         elsif !bat_text.empty?
+           "#{bat_text} ─ up #{format_uptime(snap.uptime_s)}"
+         else
+           "up #{format_uptime(snap.uptime_s)} ─ 1000 ms"
+         end
+
+  body = Array(String).new
+  r = 0
+  while r < tall
+    l_part = if r == 0
+               spread_line(left_hdr, right_hdr, graph_w)
+             else
+               r - 1 < plot.size ? plot[r - 1] : repeat(" ", graph_w)
+             end
+    r_part = r < core_rows.size ? core_rows[r] : ""
+    if core_w > 0
+      body.push(fit_cell(l_part, graph_w) + " " + r_part)
+    else
+      body.push(fit_cell(l_part, graph_w))
+    end
+    r = r + 1
+  end
+
+  pe_tag = (cpu.p_core_count > 0 || cpu.e_core_count > 0) ? " (#{cpu.p_core_count}P/#{cpu.e_core_count}E)" : ""
+  panel(snap.cpu_brand + pe_tag, note, body, width, height, border_color, theme)
+end
+
+def battery_note(bat : BatteryMetrics) : String
+  return "" if !bat.available
+  base = "bat #{bat.percent}%"
+  if bat.charging
+    base + " chg"
+  elsif bat.minutes_left > 0
+    hh = bat.minutes_left // 60
+    mm = bat.minutes_left % 60
+    mm_s = mm < 10 ? "0#{mm}" : "#{mm}"
+    "#{base} #{hh}:#{mm_s}"
+  else
+    base
+  end
+end
+
+def build_core_lines(cores : Array(Float64), tall : Int32, room : Int32, theme : Theme) : Array(String)
+  rows = Array(String).new
+  return rows if cores.empty? || tall <= 0 || room < 12
+
+  cols = (cores.size + tall - 1) // tall
+  bar_w = (room // cols) - 11
+  bar_w = 10 if bar_w > 10
+  bar_w = 0 if bar_w < 3
+  cell_w = bar_w == 0 ? 10 : bar_w + 11
+  if cols * cell_w > room
+    cols = room // cell_w
+    cols = 1 if cols < 1
+  end
+
+  row = 0
+  while row < tall
+    line = ""
+    col = 0
+    while col < cols
+      idx = col * tall + row
+      if idx < cores.size
+        val = cores[idx]
+        lbl = pad_right("C#{idx}", 4)
+        pct_s = pad_left("#{val.round.to_i32}%", 4)
+        seg = "#{theme.dim}#{lbl}#{RESET}"
+        if bar_w > 0
+          seg = seg + render_meter(val, bar_w, theme) + " "
+        end
+        seg = seg + "#{theme.load_pen(val)}#{pct_s}#{RESET}  "
+        line = line + seg
+      else
+        line = line + repeat(" ", cell_w)
+      end
+      col = col + 1
+    end
+    rows.push(line)
+    row = row + 1
+  end
+  rows
+end
+
+# ── Left Side Panels (Memory, Network, GPU, Disks) ──────────────────
+def build_side_panels(
+  snap : Snapshot,
+  history : History,
+  theme : Theme,
+  width : Int32,
+  height : Int32,
+) : Array(String)
+  mem_h = 5
+  rest = height - mem_h
+  net_h = rest >= 4 ? 4 : 0
+  rest = rest - net_h
+  gpu_h = (snap.gpu.available && rest >= 4) ? 4 : 0
+  rest = rest - gpu_h
+  disk_h = rest >= 4 ? 4 : (rest >= 3 ? 3 : 0)
+  rest = rest - disk_h
+
+  if rest > 0
+    extra_mem = rest // 2
+    extra_net = rest - extra_mem
+    mem_h = mem_h + extra_mem
+    if net_h > 0
+      net_h = net_h + extra_net
+    else
+      mem_h = mem_h + extra_net
+    end
+  end
+
+  out_lines = Array(String).new
+  inner = width - 2
+
+  # 1. Memory box
+  mem = snap.mem
+  mp = mem.used_pct
+  mem_body = Array(String).new
+  mem_body.push(spread_line(
+    "#{BOLD}#{theme.load_pen(mp)}#{format_one_decimal(mp)}%#{RESET}",
+    "#{theme.dim}#{format_bytes(mem.used_bytes)} / #{format_bytes(mem.total_bytes)}#{RESET}",
+    inner
+  ))
+  mem_body.push(render_meter(mp, inner, theme))
+  mem_body.push("#{theme.dim}act #{theme.text}#{format_bytes(mem.active_bytes)}#{theme.dim}  wire #{theme.text}#{format_bytes(mem.wired_bytes)}#{theme.dim}  cmp #{theme.text}#{format_bytes(mem.compressed_bytes)}#{RESET}")
+  mem_graph_h = mem_h - 5
+  if mem_graph_h > 0
+    mem_vals = Array(Float64).new
+    i = 0
+    while i < history.samples.size
+      mem_vals.push(history.samples[i].mem.used_pct)
+      i = i + 1
+    end
+    mplot = braille_graph(mem_vals, inner, mem_graph_h, theme)
+    i = 0
+    while i < mplot.size
+      mem_body.push(mplot[i])
+      i = i + 1
+    end
+  end
+  mem_panel = panel("memory", "free #{format_bytes(mem.free_bytes)}", mem_body, width, mem_h, theme.mem, theme)
+  i = 0
+  while i < mem_panel.size
+    out_lines.push(mem_panel[i])
+    i = i + 1
+  end
+
+  # 2. Network box
+  if net_h > 0
+    net = snap.net
+    net_body = Array(String).new
+    net_body.push(spread_line(
+      "#{theme.net}↓ #{format_rate(net.rx_bytes_per_s)}#{RESET}  #{theme.sent}↑ #{format_rate(net.tx_bytes_per_s)}#{RESET}",
+      "#{theme.dim}↓#{format_bytes(net.rx_total_bytes)} ↑#{format_bytes(net.tx_total_bytes)}#{RESET}",
+      inner
+    ))
+    net_graph_h = net_h - 3
+    if net_graph_h > 0
+      net_vals = Array(Float64).new
+      max_rate = 1024.0
+      i = 0
+      while i < history.samples.size
+        rt = history.samples[i].net.total_rate
+        max_rate = rt if rt > max_rate
+        i = i + 1
+      end
+      i = 0
+      while i < history.samples.size
+        net_vals.push((history.samples[i].net.total_rate / max_rate) * 100.0)
+        i = i + 1
+      end
+      nplot = braille_graph(net_vals, inner, net_graph_h, theme)
+      i = 0
+      while i < nplot.size
+        net_body.push(nplot[i])
+        i = i + 1
+      end
+    end
+    net_panel = panel("network", "", net_body, width, net_h, theme.net, theme)
+    i = 0
+    while i < net_panel.size
+      out_lines.push(net_panel[i])
+      i = i + 1
+    end
+  end
+
+  # 3. GPU box
+  if gpu_h > 0
+    gpu = snap.gpu
+    gp = gpu.util_pct
+    gpu_body = Array(String).new
+    gpu_body.push(spread_line(
+      "#{BOLD}#{theme.load_pen(gp)}#{format_one_decimal(gp)}%#{RESET} #{theme.dim}r#{format_one_decimal(gpu.renderer_pct)} t#{format_one_decimal(gpu.tiler_pct)}#{RESET}",
+      "#{theme.dim}#{format_bytes(gpu.mem_used_bytes)}/#{format_bytes(gpu.mem_alloc_bytes)}#{RESET}",
+      inner
+    ))
+    gpu_body.push(render_meter(gp, inner, theme))
+    gpu_panel = panel("gpu", gpu.name, gpu_body, width, gpu_h, theme.gpu, theme)
+    i = 0
+    while i < gpu_panel.size
+      out_lines.push(gpu_panel[i])
+      i = i + 1
+    end
+  end
+
+  # 4. Disks box (capacity + live R/W I/O)
+  if disk_h > 0
+    d = snap.disk
+    dp = d.used_pct
+    bar_w = inner - 22
+    bar_w = 6 if bar_w < 6
+    d_body = Array(String).new
+    d_body.push(
+      "#{theme.text}/#{RESET}  " +
+      render_meter(dp, bar_w, theme) + " " +
+      "#{theme.load_pen(dp)}#{pad_left(format_one_decimal(dp) + "%", 5)}#{RESET} " +
+      "#{theme.dim}#{format_bytes(d.free_bytes)} free#{RESET}"
+    )
+    if disk_h >= 4
+      d_body.push("#{theme.dim}R #{theme.disk}#{format_rate(d.read_bytes_per_s)}#{RESET}  #{theme.dim}W #{theme.sent}#{format_rate(d.write_bytes_per_s)}#{RESET}")
+    end
+    d_panel = panel("disks", "#{format_bytes(d.used_bytes)}/#{format_bytes(d.total_bytes)}", d_body, width, disk_h, theme.disk, theme)
+    i = 0
+    while i < d_panel.size
+      out_lines.push(d_panel[i])
+      i = i + 1
+    end
+  end
+
+  out_lines
+end
+
+# ── Right Panel: Processes / Events / Search Results / Details ──────
+def build_processes_panel(
+  snap : Snapshot,
+  history : History,
+  state : UiState,
+  theme : Theme,
+  width : Int32,
+  height : Int32,
+) : Array(String)
+  inner = width - 2
+  tall = height - 2
+  body = Array(String).new
+
+  # 1. Multi-line :port / file lookup results overlay
+  if state.has_search_results?
+    hdr = "#{BOLD}#{theme.dim}" +
+          pad_left("PID", 7) + " " +
+          pad_right("PROGRAM", inner - 26) + " " +
+          pad_left("THR", 4) + " " +
+          pad_left("MEM", 8) + "#{RESET}"
+    body.push(hdr)
+    if state.search_results.empty?
+      body.push("#{theme.dim}No matching accessible processes found.#{RESET}")
+    else
+      name_w = inner - 26
+      name_w = 12 if name_w < 12
+      shown = 0
+      while shown < tall - 1 && shown < state.search_results.size
+        p = state.search_results[shown]
+        body.push(
+          "#{theme.dim}#{pad_left(p.pid.to_s, 7)}#{RESET} " +
+          "#{theme.text}#{pad_right(p.name, name_w)}#{RESET} " +
+          "#{theme.dim}#{pad_left(p.threads.to_s, 4)}#{RESET} " +
+          "#{theme.mem}#{pad_left(format_bytes(p.rss_bytes), 8)}#{RESET}"
+        )
+        shown = shown + 1
+      end
+    end
+    return panel(state.search_title, "#{state.search_results.size} found ─ Esc close", body, width, height, theme.net, theme)
+  end
+
+  # 2. Recent process start/exit events view
+  if state.show_events
+    hdr = "#{BOLD}#{theme.dim}" +
+          pad_right("EVENT", 7) + " " +
+          pad_left("PID", 7) + "  " +
+          pad_right("NAME", inner - 17) + "#{RESET}"
+    body.push(hdr)
+
+    ev_count = history.events.size
+    if ev_count == 0
+      body.push("#{theme.dim}No process start/exit events recorded yet...#{RESET}")
+    else
+      shown = 0
+      idx = ev_count - 1
+      while idx >= 0 && shown < tall - 1
+        ev = history.events[idx]
+        ec = ev.kind == "START" ? theme.cpu : theme.proc
+        body.push("#{ec}#{pad_right(ev.kind, 7)}#{RESET} #{theme.dim}#{pad_left(ev.pid.to_s, 7)}#{RESET}  #{theme.text}#{ev.name}#{RESET}")
+        idx = idx - 1
+        shown = shown + 1
+      end
+    end
+    return panel("events", "#{history.events.size} recorded", body, width, height, theme.proc, theme)
+  end
+
+  # 3. Main process list (flat sorted OR ppid tree) + optional details pane
+  filtered = filter_procs(snap.procs, state.filter_query)
+  detail_h = state.show_details ? 7 : 0
+  list_h = tall - 1 - detail_h
+  list_h = 3 if list_h < 3
+
+  name_w = inner - 36
+  name_w = 12 if name_w < 12
+  hdr = "#{BOLD}#{theme.dim}" +
+        pad_left("PID", 7) + " " +
+        pad_right("PROGRAM", name_w) + " " +
+        pad_left("THR", 4) + " " +
+        pad_left("MEM", 7) + " " +
+        pad_left("GROW", 7) + " " +
+        pad_left("CPU%", 6) + "#{RESET}"
+  body.push(hdr)
+
+  selected_proc = nil.as(ProcInfo | ::Nil)
+
+  if state.tree_mode
+    tree = build_proc_tree(filtered)
+    total = tree.size
+    sel = clamp_sel(state.selected_idx, total)
+    off = adjust_scroll(state.scroll_offset, sel, list_h, total)
+    state.selected_idx = sel
+    state.scroll_offset = off
+    selected_proc = (sel >= 0 && sel < total) ? tree[sel].proc : nil
+
+    r = 0
+    while r < list_h && off + r < total
+      idx = off + r
+      tr = tree[idx]
+      p = tr.proc
+      label = tr.prefix + p.name
+      plain_row = pad_left(p.pid.to_s, 7) + " " +
+                  pad_right_chars(label, name_w) + " " +
+                  pad_left(p.threads.to_s, 4) + " " +
+                  pad_left(format_bytes(p.rss_bytes), 7) + " " +
+                  pad_left(format_signed_bytes(p.rss_delta_bytes), 7) + " " +
+                  pad_left(format_one_decimal(p.cpu_pct), 6)
+      if idx == sel
+        body.push(theme.chosen + fit_cell(plain_row, inner) + RESET)
+      else
+        cc = theme.load_pen(p.cpu_pct)
+        gc = p.rss_delta_bytes > 0_i64 ? theme.warn : (p.rss_delta_bytes < 0_i64 ? theme.cpu : theme.dim)
+        body.push(
+          "#{theme.dim}#{pad_left(p.pid.to_s, 7)}#{RESET} " +
+          "#{theme.text}#{pad_right_chars(label, name_w)}#{RESET} " +
+          "#{theme.dim}#{pad_left(p.threads.to_s, 4)}#{RESET} " +
+          "#{theme.mem}#{pad_left(format_bytes(p.rss_bytes), 7)}#{RESET} " +
+          "#{gc}#{pad_left(format_signed_bytes(p.rss_delta_bytes), 7)}#{RESET} " +
+          "#{cc}#{pad_left(format_one_decimal(p.cpu_pct), 6)}#{RESET}"
+        )
+      end
+      r = r + 1
+    end
+  else
+    sorted = sort_procs(filtered, state.sort_mode)
+    total = sorted.size
+    sel = clamp_sel(state.selected_idx, total)
+    off = adjust_scroll(state.scroll_offset, sel, list_h, total)
+    state.selected_idx = sel
+    state.scroll_offset = off
+    selected_proc = (sel >= 0 && sel < total) ? sorted[sel] : nil
+
+    r = 0
+    while r < list_h && off + r < total
+      idx = off + r
+      p = sorted[idx]
+      plain_row = pad_left(p.pid.to_s, 7) + " " +
+                  pad_right_chars(p.name, name_w) + " " +
+                  pad_left(p.threads.to_s, 4) + " " +
+                  pad_left(format_bytes(p.rss_bytes), 7) + " " +
+                  pad_left(format_signed_bytes(p.rss_delta_bytes), 7) + " " +
+                  pad_left(format_one_decimal(p.cpu_pct), 6)
+      if idx == sel
+        body.push(theme.chosen + fit_cell(plain_row, inner) + RESET)
+      else
+        cc = theme.load_pen(p.cpu_pct)
+        gc = p.rss_delta_bytes > 0_i64 ? theme.warn : (p.rss_delta_bytes < 0_i64 ? theme.cpu : theme.dim)
+        body.push(
+          "#{theme.dim}#{pad_left(p.pid.to_s, 7)}#{RESET} " +
+          "#{theme.text}#{pad_right_chars(p.name, name_w)}#{RESET} " +
+          "#{theme.dim}#{pad_left(p.threads.to_s, 4)}#{RESET} " +
+          "#{theme.mem}#{pad_left(format_bytes(p.rss_bytes), 7)}#{RESET} " +
+          "#{gc}#{pad_left(format_signed_bytes(p.rss_delta_bytes), 7)}#{RESET} " +
+          "#{cc}#{pad_left(format_one_decimal(p.cpu_pct), 6)}#{RESET}"
+        )
+      end
+      r = r + 1
+    end
+  end
+
+  # Pad empty lines before optional details pane
+  while body.size < list_h + 1
+    body.push("")
+  end
+
+  # Details pane (Enter toggle)
+  if state.show_details
+    body.push("#{theme.proc}" + repeat("─", inner) + "#{RESET}")
+    if !selected_proc.nil?
+      sp = selected_proc
+      cpu_s = sp.cpu_time_ns // 1_000_000_000_u64
+      body.push("#{BOLD}#{theme.text}#{sp.name}#{RESET}  #{theme.dim}PID #{theme.text}#{sp.pid}#{theme.dim}  PPID #{theme.text}#{sp.ppid}#{theme.dim}  Threads #{theme.text}#{sp.threads}#{RESET}")
+      body.push("#{theme.dim}CPU #{theme.load_pen(sp.cpu_pct)}#{format_one_decimal(sp.cpu_pct)}%#{RESET}  #{theme.dim}CPU Time #{theme.text}#{cpu_s}s#{RESET}")
+      body.push("#{theme.dim}RAM #{theme.mem}#{format_bytes(sp.rss_bytes)}#{RESET}  #{theme.dim}Growth #{theme.warn}#{format_signed_bytes(sp.rss_delta_bytes)}#{RESET}")
+      body.push("#{theme.dim}Actions: #{theme.text}x#{theme.dim} SIGTERM   #{theme.text}s#{theme.dim} SIGSTOP   #{theme.text}r#{theme.dim} SIGCONT   #{theme.text}Esc#{theme.dim} close#{RESET}")
+    else
+      body.push("#{theme.dim}No process selected.#{RESET}")
+    end
+  end
+
+  mode_tag = state.tree_mode ? "tree" : "by #{sort_mode_label(state.sort_mode)}"
+  filter_tag = state.filter_query.empty? ? "" : " /#{state.filter_query}"
+  panel("processes", "#{mode_tag}#{filter_tag} ─ #{theme.name} ─ #{history.size}/#{history.max_samples}", body, width, height, theme.proc, theme)
+end
+
+# ── Footer (1 line, matches wtop) ───────────────────────────────────
+def build_footer(state : UiState, theme : Theme, width : Int32) : String
+  txt = if state.confirm_action?
+          "#{BOLD}#{theme.warn}Send #{state.confirm_label} to PID #{state.confirm_pid} (#{state.confirm_name})? [y/N]#{RESET}"
+        elsif state.filter_mode
+          "#{BOLD}#{theme.net}filter:#{RESET} /#{state.filter_query}_  #{theme.dim}(Enter keep, Esc clear)#{RESET}"
+        elsif state.port_mode
+          "#{BOLD}#{theme.net}port:#{RESET} :#{state.port_input}_  #{theme.dim}(Enter search, Esc cancel)#{RESET}"
+        elsif state.file_mode
+          "#{BOLD}#{theme.net}file:#{RESET} #{state.file_input}_  #{theme.dim}(Enter search, Esc cancel)#{RESET}"
+        elsif !state.status_msg.empty?
+          "#{theme.warn}#{state.status_msg}#{RESET}"
+        else
+          "#{theme.text}↑↓#{theme.dim} sel  " +
+            "#{theme.text}⏎#{theme.dim} info  " +
+            "#{theme.text}x#{theme.dim} kill  " +
+            "#{theme.text}e#{theme.dim} tree  " +
+            "#{theme.text}/#{theme.dim} find  " +
+            "#{theme.text}b []#{theme.dim} time  " +
+            "#{theme.text}␣#{theme.dim} pause  " +
+            "#{theme.text}a#{theme.dim} ev  " +
+            "#{theme.text}c m d#{theme.dim} sort  " +
+            "#{theme.text}: f#{theme.dim} io  " +
+            "#{theme.text}T#{theme.dim} theme  " +
+            "#{theme.text}q#{theme.dim} quit#{RESET}"
+        end
+  fit_cell(txt, width)
+end
+
+# ── Rounded Box With Title & Optional Note (exact column math) ──────
+def panel(
+  title : String,
+  note : String,
+  body : Array(String),
+  width : Int32,
+  height : Int32,
+  border : String,
+  theme : Theme,
+) : Array(String)
+  lines = Array(String).new
+  inner = width - 2
+  tall = height - 2
+  tall = 0 if tall < 0
+
+  if note.empty?
+    head = "#{BOLD}#{border}#{title}#{RESET}"
+    dashes = inner - 1 - visible_len(title)
+    dashes = 0 if dashes < 0
+    lines.push("#{border}╭─#{RESET}" + head + "#{border}" + repeat("─", dashes) + "╮#{RESET}")
+  else
+    t_str = "#{BOLD}#{border}#{title}#{RESET}"
+    n_str = "#{theme.dim}#{note}#{RESET}"
+    dashes = inner - 5 - visible_len(title) - visible_len(note)
+    if dashes < 1
+      d2 = inner - 1 - visible_len(title)
+      d2 = 0 if d2 < 0
+      lines.push("#{border}╭─#{RESET}" + t_str + "#{border}" + repeat("─", d2) + "╮#{RESET}")
+    else
+      lines.push("#{border}╭─#{RESET}" + t_str + " #{border}" + repeat("─", dashes) + "#{RESET} " + n_str + "#{border} ─╮#{RESET}")
+    end
+  end
+
+  r = 0
+  while r < tall
+    content = r < body.size ? body[r] : ""
+    lines.push("#{border}│#{RESET}" + fit_cell(content, inner) + "#{border}│#{RESET}")
+    r = r + 1
+  end
+
+  lines.push("#{border}╰" + repeat("─", inner) + "╯#{RESET}")
+  lines
+end
+
+def render_meter(percent : Float64, width : Int32, theme : Theme) : String
+  return "" if width <= 0
+  lit = ((percent * width.to_f64) / 100.0).round.to_i32
+  lit = 0 if lit < 0
+  lit = width if lit > width
+  buf = ""
+  i = 0
+  while i < lit
+    buf = buf + theme.load_pen(((i + 1).to_f64 * 100.0) / width.to_f64) + "■"
+    i = i + 1
+  end
+  if lit < width
+    buf = buf + theme.empty + repeat("■", width - lit)
+  end
+  buf + RESET
+end
+
+def braille_graph(values : Array(Float64), width : Int32, height : Int32, theme : Theme) : Array(String)
+  rows = Array(String).new
+  return rows if width <= 0 || height <= 0
+  steps = height * 4
+  start = values.size - width * 2
+  row = 0
+  while row < height
+    base = (height - 1 - row) * 4
+    pen = theme.load_pen(((height - row).to_f64 * 100.0) / height.to_f64)
+    line = ""
+    col = 0
+    while col < width
+      left_l = val_level(values, start + col * 2, steps) - base
+      right_l = val_level(values, start + col * 2 + 1, steps) - base
+      line = line + braille_char(clamp_dots(left_l), clamp_dots(right_l))
+      col = col + 1
+    end
+    rows.push(pen + line + RESET)
+    row = row + 1
+  end
+  rows
+end
+
+def val_level(values : Array(Float64), idx : Int32, steps : Int32) : Int32
+  return 0 if idx < 0 || idx >= values.size
+  v = values[idx]
+  return 0 if v <= 0.0
+  tall = ((v * steps.to_f64) / 100.0).round.to_i32
+  tall < 1 ? 1 : (tall > steps ? steps : tall)
+end
+
+def clamp_dots(d : Int32) : Int32
+  d < 0 ? 0 : (d > 4 ? 4 : d)
+end
+
+def braille_char(left : Int32, right : Int32) : String
+  bits = 0
+  bits = bits | 0x40 if left >= 1
+  bits = bits | 0x04 if left >= 2
+  bits = bits | 0x02 if left >= 3
+  bits = bits | 0x01 if left >= 4
+  bits = bits | 0x80 if right >= 1
+  bits = bits | 0x20 if right >= 2
+  bits = bits | 0x10 if right >= 3
+  bits = bits | 0x08 if right >= 4
+  return " " if bits == 0
+  b1 = 0xE2_u8
+  b2 = (0xA0 | (bits >> 6)).to_u8
+  b3 = (0x80 | (bits & 0x3F)).to_u8
+  String.new([b1, b2, b3])
+end
+
+def clamp_sel(sel : Int32, total : Int32) : Int32
+  return 0 if total <= 0
+  return 0 if sel < 0
+  return total - 1 if sel >= total
+  sel
+end
+
+def adjust_scroll(offset : Int32, sel : Int32, view_h : Int32, total : Int32) : Int32
+  off = offset
+  off = 0 if off < 0
+  if sel < off
+    off = sel
+  elsif sel >= off + view_h
+    off = sel - view_h + 1
+  end
+  max_off = total > view_h ? total - view_h : 0
+  off = max_off if off > max_off
+  off = 0 if off < 0
+  off
+end
+
+def pad_right_chars(text : String, width : Int32) : String
+  vlen = visible_len(text)
+  if vlen > width
+    return fit_cell(text, width)
+  elsif vlen == width
+    return text
+  end
+  text + repeat(" ", width - vlen)
+end
+
+def spread_line(left : String, right : String, width : Int32) : String
+  gap = width - visible_len(left) - visible_len(right)
+  return fit_cell(left, width) if gap < 1
+  left + repeat(" ", gap) + right
+end
+
+def visible_len(s : String) : Int32
+  len = 0
+  in_esc = false
+  s.each_char do |ch|
+    if in_esc
+      if ch == 'm'
+        in_esc = false
+      end
+    elsif ch == '\e'
+      in_esc = true
+    else
+      len = len + 1
+    end
+  end
+  len
+end
+
+def fit_cell(s : String, width : Int32) : String
+  return "" if width <= 0
+  vlen = visible_len(s)
+  if vlen == width
+    return s
+  elsif vlen < width
+    return s + repeat(" ", width - vlen)
+  else
+    out_s = ""
+    vis = 0
+    in_esc = false
+    s.each_char do |ch|
+      if in_esc
+        out_s = out_s + ch.to_s
+        if ch == 'm'
+          in_esc = false
+        end
+      elsif ch == '\e'
+        in_esc = true
+        out_s = out_s + ch.to_s
+      elsif vis < width
+        out_s = out_s + ch.to_s
+        vis = vis + 1
+      end
+    end
+    return out_s + RESET
+  end
+end
+
+def repeat(ch : String, count : Int32) : String
+  return "" if count <= 0
+  buf = ""
+  i = 0
+  while i < count
+    buf = buf + ch
+    i = i + 1
+  end
+  buf
+end

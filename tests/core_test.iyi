@@ -1,0 +1,120 @@
+module tests/core_test
+
+import src/core/snapshot::{CpuMetrics, DiskMetrics, MemMetrics, NetMetrics, ProcInfo, Snapshot, format_bytes, format_rate, format_signed_bytes, format_uptime}
+import src/core/history::{History, SORT_CPU, SORT_GROWTH, SORT_MEM, build_proc_tree, filter_procs, sort_procs}
+
+def make_snap(ts : Int64, cpu_pct : Float64, mem_used : UInt64, procs : Array(ProcInfo) = Array(ProcInfo).new) : Snapshot
+  cpu = CpuMetrics.new(cpu_pct, cpu_pct * 0.7, cpu_pct * 0.3, 100.0 - cpu_pct, 8)
+  mem = MemMetrics.new(1000_u64, mem_used, mem_used, 0_u64, 0_u64, 1000_u64 - mem_used)
+  disk = DiskMetrics.new(1000_u64, 400_u64, 600_u64)
+  net = NetMetrics.new(2048.0, 1024.0, 10000_u64, 5000_u64)
+  Snapshot.new(ts, 120_i64, "test-mac", "Apple Test", 1.0, 0.8, 0.5, cpu, mem, disk, net, procs)
+end
+
+def assert_eq(actual : String, expected : String, label : String) : Void
+  if actual != expected
+    raise "FAIL [#{label}]: expected '#{expected}', got '#{actual}'"
+  end
+end
+
+def assert_eq_i32(actual : Int32, expected : Int32, label : String) : Void
+  if actual != expected
+    raise "FAIL [#{label}]: expected #{expected}, got #{actual}"
+  end
+end
+
+# Formatters
+assert_eq(format_bytes(512_u64), "512B", "bytes B")
+assert_eq(format_bytes(2048_u64), "2.0K", "bytes K")
+assert_eq(format_bytes(1048576_u64 * 5_u64), "5.0M", "bytes M")
+assert_eq(format_signed_bytes(0_i64), "0B", "signed zero")
+assert_eq(format_signed_bytes(1024_i64), "+1.0K", "signed pos")
+assert_eq(format_signed_bytes(-2048_i64), "-2.0K", "signed neg")
+assert_eq(format_uptime(3661_i64), "1h 1m", "uptime hm")
+assert_eq(format_rate(2048.0), "2.0K/s", "rate K/s")
+assert_eq(format_uptime(90000_i64), "1d 1h 0m", "uptime dhm")
+
+# History & busiest peak
+h = History.new(3)
+h.push(make_snap(1_i64, 15.0, 300_u64))
+h.push(make_snap(2_i64, 88.5, 500_u64))
+h.push(make_snap(3_i64, 22.0, 400_u64))
+assert_eq_i32(h.size, 3, "history size")
+assert_eq_i32(h.busiest_index, 1, "busiest peak index")
+
+# Ring buffer eviction
+h.push(make_snap(4_i64, 40.0, 450_u64))
+assert_eq_i32(h.size, 3, "history eviction size")
+assert_eq_i32(h.busiest_index, 0, "busiest after shift")
+
+# Process sorting
+procs = Array(ProcInfo).new
+procs.push(ProcInfo.new(1, "idle", 1.0, 100_u64, 50_i64, 1, 10_u64))
+procs.push(ProcInfo.new(2, "cpu_hog", 90.0, 200_u64, 0_i64, 4, 900_u64))
+procs.push(ProcInfo.new(3, "leaker", 10.0, 500_u64, 300_i64, 2, 100_u64))
+
+by_cpu = sort_procs(procs, SORT_CPU)
+assert_eq(by_cpu[0].name, "cpu_hog", "sort cpu")
+
+by_mem = sort_procs(procs, SORT_MEM)
+assert_eq(by_mem[0].name, "leaker", "sort mem")
+
+by_growth = sort_procs(procs, SORT_GROWTH)
+assert_eq(by_growth[0].name, "leaker", "sort growth")
+
+# Recent process start/exit events
+ev_hist = History.new(10)
+p_set_1 = Array(ProcInfo).new
+p_set_1.push(ProcInfo.new(10, "alpha", 1.0, 100_u64, 0_i64, 1, 0_u64))
+p_set_1.push(ProcInfo.new(20, "beta", 2.0, 200_u64, 0_i64, 1, 0_u64))
+ev_hist.push(make_snap(10_i64, 10.0, 300_u64, p_set_1))
+assert_eq_i32(ev_hist.events.size, 0, "no events on first snap")
+
+p_set_2 = Array(ProcInfo).new
+p_set_2.push(ProcInfo.new(10, "alpha", 1.0, 100_u64, 0_i64, 1, 0_u64))
+p_set_2.push(ProcInfo.new(30, "gamma", 3.0, 300_u64, 0_i64, 1, 0_u64))
+ev_hist.push(make_snap(11_i64, 12.0, 350_u64, p_set_2))
+assert_eq_i32(ev_hist.events.size, 2, "two events recorded")
+assert_eq(ev_hist.events[0].kind, "START", "gamma started")
+assert_eq(ev_hist.events[0].name, "gamma", "gamma name")
+assert_eq(ev_hist.events[1].kind, "EXIT", "beta exited")
+assert_eq(ev_hist.events[1].name, "beta", "beta name")
+
+# Filter by name and PID
+f_by_name = filter_procs(procs, "LEAK")
+assert_eq_i32(f_by_name.size, 1, "filter name size")
+assert_eq(f_by_name[0].name, "leaker", "filter name match")
+
+f_by_pid = filter_procs(procs, "2")
+assert_eq_i32(f_by_pid.size, 1, "filter pid size")
+assert_eq(f_by_pid[0].name, "cpu_hog", "filter pid match")
+
+# Process tree ordering by ppid
+t_procs = Array(ProcInfo).new
+t_procs.push(ProcInfo.new(1, "launchd", 1.0, 100_u64, 0_i64, 1, 0_u64, 0))
+t_procs.push(ProcInfo.new(10, "parent", 5.0, 200_u64, 0_i64, 2, 0_u64, 1))
+t_procs.push(ProcInfo.new(20, "child", 2.0, 150_u64, 0_i64, 1, 0_u64, 10))
+tree = build_proc_tree(t_procs)
+assert_eq_i32(tree.size, 3, "tree size")
+assert_eq(tree[0].proc.name, "launchd", "tree root")
+assert_eq(tree[1].proc.name, "parent", "tree child")
+assert_eq(tree[2].proc.name, "child", "tree grandchild")
+assert_eq(tree[1].prefix, "└─", "tree prefix")
+
+# History compaction keeps full latest snapshot, caps older frames
+big_procs = Array(ProcInfo).new
+k = 0
+while k < 100
+  big_procs.push(ProcInfo.new(k + 1, "p#{k}", k.to_f64, (k * 10).to_u64, k.to_i64, 1, 0_u64, 1))
+  k = k + 1
+end
+c_hist = History.new(10)
+c_hist.push(make_snap(100_i64, 20.0, 400_u64, big_procs))
+assert_eq_i32(c_hist.samples[0].procs.size, 100, "latest kept full before push")
+c_hist.push(make_snap(101_i64, 25.0, 420_u64, big_procs))
+if c_hist.samples[0].procs.size > 38
+  raise "FAIL [compaction]: expected <= 38 procs in older frame, got #{c_hist.samples[0].procs.size}"
+end
+assert_eq_i32(c_hist.samples[1].procs.size, 100, "new latest kept full")
+
+puts "core_test: all assertions passed!"

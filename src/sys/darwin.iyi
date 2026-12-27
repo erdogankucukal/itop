@@ -1,0 +1,859 @@
+@[Unsafe("macOS system metrics are collected via Mach, libproc, sysctl, statfs, and poll")]
+module src/sys/darwin
+
+import std/system::{System}
+import std/time::{Time}
+import src/core/snapshot::{BatteryMetrics, CpuMetrics, DiskMetrics, GpuMetrics, MemMetrics, NetMetrics, ProcInfo, Snapshot}
+
+@[Link(framework: "IOKit")]
+lib LibIOKit
+  fun IOServiceMatching(name : UInt8*) : Void*
+  fun IOServiceGetMatchingService(main_port : UInt32, matching : Void*) : UInt32
+  fun IOServiceGetMatchingServices(main_port : UInt32, matching : Void*, existing : UInt32*) : Int32
+  fun IOIteratorNext(iterator : UInt32) : UInt32
+  fun IORegistryEntryCreateCFProperty(entry : UInt32, key : Void*, allocator : Void*, options : UInt32) : Void*
+  fun IOObjectRelease(object : UInt32) : Int32
+end
+
+@[Link(framework: "CoreFoundation")]
+lib LibCF
+  fun CFStringCreateWithCString(alloc : Void*, c_str : UInt8*, encoding : UInt32) : Void*
+  fun CFDictionaryGetValue(the_dict : Void*, key : Void*) : Void*
+  fun CFNumberGetValue(number : Void*, the_type : Int32, value_ptr : Void*) : UInt8
+  fun CFBooleanGetValue(boolean : Void*) : UInt8
+  fun CFGetTypeID(cf : Void*) : UInt64
+  fun CFBooleanGetTypeID : UInt64
+  fun CFRelease(cf : Void*) : Void
+end
+
+CF_STRING_ENCODING_UTF8 = 0x08000100_u32
+CF_NUMBER_SINT64_TYPE   =              4
+PROCESSOR_CPU_LOAD_INFO =              2
+
+lib LibC
+  fun mach_host_self : UInt32
+  fun mach_task_self : UInt32
+  fun host_statistics(host : UInt32, flavor : Int32, info : Void*, count : UInt32*) : Int32
+  fun host_statistics64(host : UInt32, flavor : Int32, info : Void*, count : UInt32*) : Int32
+  fun host_processor_info(host : UInt32, flavor : Int32, out_processor_count : UInt32*, out_processor_info : Int32**, out_processor_info_cnt : UInt32*) : Int32
+  fun vm_deallocate(target_task : UInt32, address : UInt64, size : UInt64) : Int32
+  fun sysctlbyname(name : UInt8*, old : Void*, old_size : UInt64*, new : Void*, new_size : UInt64) : Int32
+  fun mach_timebase_info(info : Void*) : Int32
+  fun proc_listallpids(buffer : Void*, buffersize : Int32) : Int32
+  fun proc_pidinfo(pid : Int32, flavor : Int32, arg : UInt64, buffer : Void*, buffersize : Int32) : Int32
+  fun proc_pidfdinfo(pid : Int32, fd : Int32, flavor : Int32, buffer : Void*, buffersize : Int32) : Int32
+  fun statfs(path : UInt8*, buf : Void*) : Int32
+  fun getifaddrs(ifap : UInt8**) : Int32
+  fun freeifaddrs(ifa : UInt8*) : Void
+  fun poll(fds : Void*, nfds : UInt64, timeout : Int32) : Int32
+  fun read(fd : Int32, buf : Void*, count : UInt64) : Int64
+  fun kill(pid : Int32, sig : Int32) : Int32
+end
+
+HOST_CPU_LOAD_INFO          =       3
+HOST_CPU_LOAD_INFO_COUNT    =   4_u32
+HOST_VM_INFO64              =       4
+HOST_VM_INFO64_COUNT        = 104_u32
+PROC_PIDTASKALLINFO         =       2
+SIZEOF_TASKALLINFO          =     232
+PROC_PIDLISTFDS             =       1
+SIZEOF_PROC_FDINFO          =       8
+PROX_FDTYPE_SOCKET          =   2_u32
+PROC_PIDFDSOCKETINFO        =       3
+SIZEOF_SOCKET_FDINFO        =     792
+SOCKINFO_TCP                =       2
+SOCKINFO_IN                 =       1
+AF_INET                     =       2
+AF_INET6                    =      30
+AF_LINK                     =   18_u8
+IFF_UP                      = 0x1_u32
+IFF_LOOPBACK                = 0x8_u32
+PROX_FDTYPE_VNODE           =   1_u32
+PROC_PIDFDVNODEPATHINFO     =       2
+SIZEOF_VNODE_FDINFOWITHPATH =    1200
+SIZEOF_STATFS               =    2168
+
+pub class Collector
+  @prev_user : UInt64
+  @prev_sys : UInt64
+  @prev_idle : UInt64
+  @prev_nice : UInt64
+  @has_prev_cpu : Bool
+  @prev_sample_ns : UInt64
+  @prev_proc_cpu : Hash(Int32, UInt64)
+  @prev_proc_rss : Hash(Int32, UInt64)
+  @prev_rx_bytes : UInt64
+  @prev_tx_bytes : UInt64
+  @rx_accum : UInt64
+  @tx_accum : UInt64
+  @has_prev_net : Bool
+  @prev_disk_read : UInt64
+  @prev_disk_write : UInt64
+  @has_prev_disk : Bool
+  @cpu_buf : UInt32*
+  @mem_buf : UInt8*
+  @disk_buf : UInt8*
+  @load_buf : UInt8*
+  @boot_buf : UInt8*
+  @pids_buf : Int32*
+  @proc_info_buf : UInt8*
+  @max_pids : Int32
+  @hostname : String
+  @cpu_brand : String
+  @mem_total : UInt64
+  @page_size : UInt64
+  @cpu_count : Int32
+  @p_core_count : Int32
+  @e_core_count : Int32
+  @prev_core_total : Array(UInt64)
+  @prev_core_idle : Array(UInt64)
+  @timebase_numer : UInt64
+  @timebase_denom : UInt64
+  @gpu_name : String
+
+  def initialize
+    @prev_user = 0_u64
+    @prev_sys = 0_u64
+    @prev_idle = 0_u64
+    @prev_nice = 0_u64
+    @has_prev_cpu = false
+    @prev_sample_ns = 0_u64
+    @prev_proc_cpu = Hash(Int32, UInt64).new
+    @prev_proc_rss = Hash(Int32, UInt64).new
+    @prev_rx_bytes = 0_u64
+    @prev_tx_bytes = 0_u64
+    @rx_accum = 0_u64
+    @tx_accum = 0_u64
+    @has_prev_net = false
+    @prev_disk_read = 0_u64
+    @prev_disk_write = 0_u64
+    @has_prev_disk = false
+    @max_pids = 4096
+    @cpu_buf = Pointer(UInt32).malloc(4_u64)
+    @mem_buf = Pointer(UInt8).malloc(416_u64)
+    @disk_buf = Pointer(UInt8).malloc(SIZEOF_STATFS.to_u64)
+    @load_buf = Pointer(UInt8).malloc(24_u64)
+    @boot_buf = Pointer(UInt8).malloc(16_u64)
+    @pids_buf = Pointer(Int32).malloc(@max_pids.to_u64)
+    @proc_info_buf = Pointer(UInt8).malloc(SIZEOF_TASKALLINFO.to_u64)
+    @hostname = System.hostname
+    @cpu_brand = read_sysctl_string("machdep.cpu.brand_string")
+    @cpu_brand = "Apple Silicon" if @cpu_brand.empty?
+    @mem_total = read_sysctl_u64("hw.memsize")
+    @page_size = System.page_size.to_u64
+    @cpu_count = System.cpu_count
+    @p_core_count = read_sysctl_i32("hw.perflevel0.logicalcpu")
+    @e_core_count = read_sysctl_i32("hw.perflevel1.logicalcpu")
+    @prev_core_total = Array(UInt64).new
+    @prev_core_idle = Array(UInt64).new
+    @gpu_name = @cpu_brand
+    tb = Pointer(UInt32).malloc(2_u64)
+    if LibC.mach_timebase_info(tb.as(Void*)) == 0 && tb[1] > 0_u32
+      @timebase_numer = tb[0].to_u64
+      @timebase_denom = tb[1].to_u64
+    else
+      @timebase_numer = 1_u64
+      @timebase_denom = 1_u64
+    end
+  end
+
+  pub def sample : Snapshot
+    now = Time.utc
+    ts = now.to_unix
+    now_ns = Time.monotonic.total_nanoseconds.to_u64
+    elapsed_ns = 0_u64
+    if @prev_sample_ns > 0_u64 && now_ns > @prev_sample_ns
+      elapsed_ns = now_ns - @prev_sample_ns
+    end
+    @prev_sample_ns = now_ns
+
+    cpu = read_cpu
+    gpu = read_gpu
+    battery = read_battery
+    mem = read_mem
+    disk = read_disk("/", elapsed_ns)
+    net = read_net(elapsed_ns)
+    l1, l5, l15 = read_loadavg
+    uptime_s = read_uptime(ts)
+    procs = read_procs(elapsed_ns)
+
+    Snapshot.new(ts, uptime_s, @hostname, @cpu_brand, l1, l5, l15, cpu, mem, disk, net, procs, gpu, battery)
+  end
+
+  def read_cpu : CpuMetrics
+    count = HOST_CPU_LOAD_INFO_COUNT
+    rc = LibC.host_statistics(LibC.mach_host_self, HOST_CPU_LOAD_INFO, @cpu_buf.as(Void*), pointerof(count))
+    if rc != 0
+      return CpuMetrics.new(0.0, 0.0, 0.0, 100.0, @cpu_count, @p_core_count, @e_core_count)
+    end
+    u = @cpu_buf[0].to_u64
+    s = @cpu_buf[1].to_u64
+    id = @cpu_buf[2].to_u64
+    ni = @cpu_buf[3].to_u64
+
+    if !@has_prev_cpu
+      @prev_user = u
+      @prev_sys = s
+      @prev_idle = id
+      @prev_nice = ni
+      @has_prev_cpu = true
+      read_per_core_pcts
+      return CpuMetrics.new(0.0, 0.0, 0.0, 100.0, @cpu_count, @p_core_count, @e_core_count)
+    end
+
+    du = u >= @prev_user ? u - @prev_user : 0_u64
+    ds = s >= @prev_sys ? s - @prev_sys : 0_u64
+    did = id >= @prev_idle ? id - @prev_idle : 0_u64
+    dni = ni >= @prev_nice ? ni - @prev_nice : 0_u64
+
+    @prev_user = u
+    @prev_sys = s
+    @prev_idle = id
+    @prev_nice = ni
+
+    total_ticks = du + ds + did + dni
+    if total_ticks == 0_u64
+      return CpuMetrics.new(0.0, 0.0, 0.0, 100.0, @cpu_count, @p_core_count, @e_core_count)
+    end
+
+    tf = total_ticks.to_f64
+    user_pct = ((du + dni).to_f64 / tf) * 100.0
+    sys_pct = (ds.to_f64 / tf) * 100.0
+    idle_pct = (did.to_f64 / tf) * 100.0
+    total_pct = user_pct + sys_pct
+    total_pct = 100.0 if total_pct > 100.0
+    core_pcts = read_per_core_pcts
+    p_pct, e_pct = split_pe_avgs(core_pcts, @p_core_count, @e_core_count)
+    CpuMetrics.new(total_pct, user_pct, sys_pct, idle_pct, @cpu_count, @p_core_count, @e_core_count, p_pct, e_pct, core_pcts)
+  end
+
+  def read_per_core_pcts : Array(Float64)
+    pcts = Array(Float64).new
+    num_cpu = 0_u32
+    info_ptr = Pointer(Int32).new(0_u64)
+    info_cnt = 0_u32
+    kr = LibC.host_processor_info(LibC.mach_host_self, PROCESSOR_CPU_LOAD_INFO, pointerof(num_cpu), pointerof(info_ptr), pointerof(info_cnt))
+    return pcts if kr != 0 || info_ptr.address == 0_u64 || num_cpu == 0_u32
+    defer LibC.vm_deallocate(LibC.mach_task_self, info_ptr.address, info_cnt.to_u64 * 4_u64)
+
+    n = num_cpu.to_i32
+    new_totals = Array(UInt64).new
+    new_idles = Array(UInt64).new
+    has_prev = @prev_core_total.size == n
+
+    i = 0
+    while i < n
+      base = i * 4
+      u = info_ptr[base].to_u32.to_u64
+      s = info_ptr[base + 1].to_u32.to_u64
+      id = info_ptr[base + 2].to_u32.to_u64
+      ni = info_ptr[base + 3].to_u32.to_u64
+      tot = u + s + id + ni
+      new_totals.push(tot)
+      new_idles.push(id)
+
+      if has_prev
+        dt = tot >= @prev_core_total[i] ? tot - @prev_core_total[i] : 0_u64
+        di = id >= @prev_core_idle[i] ? id - @prev_core_idle[i] : 0_u64
+        if dt > 0_u64
+          busy = dt >= di ? dt - di : 0_u64
+          val = (busy.to_f64 / dt.to_f64) * 100.0
+          val = 100.0 if val > 100.0
+          pcts.push(val)
+        else
+          pcts.push(0.0)
+        end
+      else
+        pcts.push(0.0)
+      end
+      i = i + 1
+    end
+
+    @prev_core_total = new_totals
+    @prev_core_idle = new_idles
+    pcts
+  end
+
+  def read_gpu : GpuMetrics
+    matching = LibIOKit.IOServiceMatching("IOAccelerator".to_unsafe)
+    return GpuMetrics.new if matching.address == 0_u64
+    service = LibIOKit.IOServiceGetMatchingService(0_u32, matching)
+    return GpuMetrics.new if service == 0_u32
+    defer LibIOKit.IOObjectRelease(service)
+
+    key_stats = LibCF.CFStringCreateWithCString(Pointer(Void).new(0_u64), "PerformanceStatistics".to_unsafe, CF_STRING_ENCODING_UTF8)
+    return GpuMetrics.new if key_stats.address == 0_u64
+    defer LibCF.CFRelease(key_stats)
+
+    dict = LibIOKit.IORegistryEntryCreateCFProperty(service, key_stats, Pointer(Void).new(0_u64), 0_u32)
+    return GpuMetrics.new if dict.address == 0_u64
+    defer LibCF.CFRelease(dict)
+
+    util = cf_dict_i64(dict, "Device Utilization %").to_f64
+    rend = cf_dict_i64(dict, "Renderer Utilization %").to_f64
+    tiler = cf_dict_i64(dict, "Tiler Utilization %").to_f64
+    mem_used = cf_dict_i64(dict, "In use system memory")
+    mem_alloc = cf_dict_i64(dict, "Alloc system memory")
+    used_u64 = mem_used > 0_i64 ? mem_used.to_u64 : 0_u64
+    alloc_u64 = mem_alloc > 0_i64 ? mem_alloc.to_u64 : 0_u64
+
+    GpuMetrics.new(@gpu_name, util, rend, tiler, used_u64, alloc_u64, true)
+  end
+
+  def read_mem : MemMetrics
+    count = HOST_VM_INFO64_COUNT
+    rc = LibC.host_statistics64(LibC.mach_host_self, HOST_VM_INFO64, @mem_buf.as(Void*), pointerof(count))
+    if rc != 0
+      return MemMetrics.new(@mem_total, 0_u64, 0_u64, 0_u64, 0_u64, @mem_total)
+    end
+    free_pages = read_u32(@mem_buf, 0).to_u64
+    active_pages = read_u32(@mem_buf, 4).to_u64
+    wired_pages = read_u32(@mem_buf, 12).to_u64
+    spec_pages = read_u32(@mem_buf, 92).to_u64
+    comp_pages = read_u32(@mem_buf, 128).to_u64
+
+    active_b = active_pages * @page_size
+    wired_b = wired_pages * @page_size
+    comp_b = comp_pages * @page_size
+    free_b = (free_pages + spec_pages) * @page_size
+    used_b = active_b + wired_b + comp_b
+    used_b = @mem_total if @mem_total > 0_u64 && used_b > @mem_total
+
+    MemMetrics.new(@mem_total, used_b, active_b, wired_b, comp_b, free_b)
+  end
+
+  def read_battery : BatteryMetrics
+    matching = LibIOKit.IOServiceMatching("AppleSmartBattery".to_unsafe)
+    return BatteryMetrics.new if matching.address == 0_u64
+    service = LibIOKit.IOServiceGetMatchingService(0_u32, matching)
+    return BatteryMetrics.new if service == 0_u32
+    defer LibIOKit.IOObjectRelease(service)
+
+    cap = iokit_entry_i64(service, "CurrentCapacity")
+    return BatteryMetrics.new if cap < 0_i64 || cap > 100_i64
+    charging = iokit_entry_bool(service, "IsCharging")
+    mins_left = iokit_entry_i64(service, "TimeRemaining")
+    mins_i32 = (mins_left > 0_i64 && mins_left < 6000_i64) ? mins_left.to_i32 : 0
+    voltage_mv = iokit_entry_i64(service, "Voltage")
+    amp_ma = iokit_entry_i64(service, "Amperage")
+    abs_ma = amp_ma < 0_i64 ? (0_i64 - amp_ma) : amp_ma
+    watts = if voltage_mv > 0_i64 && abs_ma > 0_i64
+              (voltage_mv.to_f64 * abs_ma.to_f64) / 1_000_000.0
+            else
+              0.0
+            end
+    BatteryMetrics.new(cap.to_i32, charging, mins_i32, watts, true)
+  end
+
+  def read_disk_io_totals : Tuple(UInt64, UInt64)
+    matching = LibIOKit.IOServiceMatching("IOBlockStorageDriver".to_unsafe)
+    return {0_u64, 0_u64} if matching.address == 0_u64
+    iter = 0_u32
+    rc = LibIOKit.IOServiceGetMatchingServices(0_u32, matching, pointerof(iter))
+    return {0_u64, 0_u64} if rc != 0 || iter == 0_u32
+    defer LibIOKit.IOObjectRelease(iter)
+
+    total_read = 0_u64
+    total_write = 0_u64
+    key_stats = LibCF.CFStringCreateWithCString(Pointer(Void).new(0_u64), "Statistics".to_unsafe, CF_STRING_ENCODING_UTF8)
+    return {0_u64, 0_u64} if key_stats.address == 0_u64
+    defer LibCF.CFRelease(key_stats)
+
+    entry = LibIOKit.IOIteratorNext(iter)
+    while entry != 0_u32
+      dict = LibIOKit.IORegistryEntryCreateCFProperty(entry, key_stats, Pointer(Void).new(0_u64), 0_u32)
+      if dict.address != 0_u64
+        rb = cf_dict_i64(dict, "Bytes (Read)")
+        wb = cf_dict_i64(dict, "Bytes (Write)")
+        total_read = total_read + rb.to_u64 if rb > 0_i64
+        total_write = total_write + wb.to_u64 if wb > 0_i64
+        LibCF.CFRelease(dict)
+      end
+      LibIOKit.IOObjectRelease(entry)
+      entry = LibIOKit.IOIteratorNext(iter)
+    end
+    {total_read, total_write}
+  end
+
+  def read_disk(path : String, elapsed_ns : UInt64) : DiskMetrics
+    rc = LibC.statfs(path.to_unsafe, @disk_buf.as(Void*))
+    total_b = 0_u64
+    used_b = 0_u64
+    free_b = 0_u64
+    if rc == 0
+      bsize = read_u32(@disk_buf, 0).to_u64
+      blocks = read_u64(@disk_buf, 8)
+      bavail = read_u64(@disk_buf, 24)
+      total_b = blocks * bsize
+      free_b = bavail * bsize
+      used_b = total_b >= free_b ? total_b - free_b : 0_u64
+    end
+
+    rb, wb = read_disk_io_totals
+    r_rate = 0.0
+    w_rate = 0.0
+    if @has_prev_disk && elapsed_ns > 0_u64
+      secs = elapsed_ns.to_f64 / 1_000_000_000.0
+      if secs > 0.0
+        dr = rb >= @prev_disk_read ? rb - @prev_disk_read : 0_u64
+        dw = wb >= @prev_disk_write ? wb - @prev_disk_write : 0_u64
+        r_rate = dr.to_f64 / secs
+        w_rate = dw.to_f64 / secs
+      end
+    end
+    @prev_disk_read = rb
+    @prev_disk_write = wb
+    @has_prev_disk = true
+
+    DiskMetrics.new(total_b, used_b, free_b, r_rate, w_rate)
+  end
+
+  def read_net(elapsed_ns : UInt64) : NetMetrics
+    head = Pointer(UInt8).new(0_u64)
+    if LibC.getifaddrs(pointerof(head)) != 0 || head.address == 0_u64
+      return NetMetrics.new(0.0, 0.0, 0_u64, 0_u64)
+    end
+    defer LibC.freeifaddrs(head)
+
+    rx_total = 0_u64
+    tx_total = 0_u64
+    curr = head
+    while curr.address != 0_u64
+      flags = read_u32(curr, 16)
+      addr = read_ptr(curr, 24)
+      data = read_ptr(curr, 48)
+      if addr.address != 0_u64 && data.address != 0_u64
+        fam = addr[1]
+        if fam == AF_LINK && (flags & IFF_UP) != 0_u32 && (flags & IFF_LOOPBACK) == 0_u32
+          rx_total = rx_total + read_u32(data, 40).to_u64
+          tx_total = tx_total + read_u32(data, 44).to_u64
+        end
+      end
+      curr = read_ptr(curr, 0)
+    end
+
+    rx_rate = 0.0
+    tx_rate = 0.0
+    if @has_prev_net
+      drx = rx_total >= @prev_rx_bytes ? rx_total - @prev_rx_bytes : ((0x100000000_u64 - @prev_rx_bytes) + rx_total)
+      dtx = tx_total >= @prev_tx_bytes ? tx_total - @prev_tx_bytes : ((0x100000000_u64 - @prev_tx_bytes) + tx_total)
+      @rx_accum = @rx_accum + drx
+      @tx_accum = @tx_accum + dtx
+      if elapsed_ns > 0_u64
+        secs = elapsed_ns.to_f64 / 1_000_000_000.0
+        if secs > 0.0
+          rx_rate = drx.to_f64 / secs
+          tx_rate = dtx.to_f64 / secs
+        end
+      end
+    else
+      @rx_accum = rx_total
+      @tx_accum = tx_total
+    end
+    @prev_rx_bytes = rx_total
+    @prev_tx_bytes = tx_total
+    @has_prev_net = true
+
+    NetMetrics.new(rx_rate, tx_rate, @rx_accum, @tx_accum)
+  end
+
+  def read_loadavg : Tuple(Float64, Float64, Float64)
+    size = 24_u64
+    name = "vm.loadavg"
+    rc = LibC.sysctlbyname(name.to_unsafe, @load_buf.as(Void*), pointerof(size), Pointer(Void).new(0_u64), 0_u64)
+    if rc != 0
+      return {0.0, 0.0, 0.0}
+    end
+    scale = read_i64(@load_buf, 16)
+    return {0.0, 0.0, 0.0} if scale <= 0_i64
+    sf = scale.to_f64
+    l1 = read_u32(@load_buf, 0).to_f64 / sf
+    l5 = read_u32(@load_buf, 4).to_f64 / sf
+    l15 = read_u32(@load_buf, 8).to_f64 / sf
+    {l1, l5, l15}
+  end
+
+  def read_uptime(now_s : Int64) : Int64
+    size = 16_u64
+    name = "kern.boottime"
+    rc = LibC.sysctlbyname(name.to_unsafe, @boot_buf.as(Void*), pointerof(size), Pointer(Void).new(0_u64), 0_u64)
+    return 0_i64 if rc != 0
+    boot_s = read_i64(@boot_buf, 0)
+    now_s >= boot_s ? now_s - boot_s : 0_i64
+  end
+
+  def read_procs(elapsed_ns : UInt64) : Array(ProcInfo)
+    bytes_used = LibC.proc_listallpids(@pids_buf.as(Void*), @max_pids * 4)
+    list = Array(ProcInfo).new
+    return list if bytes_used <= 0
+
+    count = bytes_used // 4
+    new_cpu = Hash(Int32, UInt64).new
+    new_rss = Hash(Int32, UInt64).new
+
+    i = 0
+    while i < count
+      pid = @pids_buf[i]
+      if pid > 0
+        got = LibC.proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0_u64, @proc_info_buf.as(Void*), SIZEOF_TASKALLINFO)
+        if got >= SIZEOF_TASKALLINFO
+          name = read_cstr(@proc_info_buf + 64, 32)
+          if name.empty?
+            name = read_cstr(@proc_info_buf + 48, 16)
+          end
+          name = "pid #{pid}" if name.empty?
+
+          ppid = read_u32(@proc_info_buf, 16).to_i32
+          rss = read_u64(@proc_info_buf, 144)
+          user_ticks = read_u64(@proc_info_buf, 152)
+          sys_ticks = read_u64(@proc_info_buf, 160)
+          threads = read_i32(@proc_info_buf, 220)
+          total_ticks = user_ticks + sys_ticks
+          total_ns = (total_ticks * @timebase_numer) // @timebase_denom
+
+          cpu_pct = 0.0
+          if elapsed_ns > 0_u64 && @prev_proc_cpu.has_key?(pid)
+            prev_ns = @prev_proc_cpu[pid]
+            if total_ns >= prev_ns
+              delta_ns = total_ns - prev_ns
+              cpu_pct = (delta_ns.to_f64 / elapsed_ns.to_f64) * 100.0
+            end
+          end
+
+          rss_delta = 0_i64
+          if @prev_proc_rss.has_key?(pid)
+            prev_r = @prev_proc_rss[pid]
+            rss_delta = rss.to_i64 - prev_r.to_i64
+          end
+
+          new_cpu[pid] = total_ns
+          new_rss[pid] = rss
+          list.push(ProcInfo.new(pid, name, cpu_pct, rss, rss_delta, threads, total_ns, ppid))
+        end
+      end
+      i = i + 1
+    end
+
+    @prev_proc_cpu = new_cpu
+    @prev_proc_rss = new_rss
+    list
+  end
+end
+
+def read_proc_summary(pid : Int32, info : UInt8*) : ProcInfo
+  got = LibC.proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0_u64, info.as(Void*), SIZEOF_TASKALLINFO)
+  if got >= SIZEOF_TASKALLINFO
+    name = read_cstr(info + 64, 32)
+    name = read_cstr(info + 48, 16) if name.empty?
+    name = "pid #{pid}" if name.empty?
+    ppid = read_u32(info, 16).to_i32
+    rss = read_u64(info, 144)
+    threads = read_i32(info, 220)
+    ProcInfo.new(pid, name, 0.0, rss, 0_i64, threads, 0_u64, ppid)
+  else
+    ProcInfo.new(pid, "pid #{pid}", 0.0, 0_u64, 0_i64, 0, 0_u64, 0)
+  end
+end
+
+# Instant user-space TCP port lookup via libproc (no lsof spawn).
+pub def find_port_owners(port : Int32) : Array(ProcInfo)
+  results = Array(ProcInfo).new
+  return results if port <= 0 || port > 65535
+
+  max_pids = 4096
+  pids = Pointer(Int32).malloc(max_pids.to_u64)
+  bytes_used = LibC.proc_listallpids(pids.as(Void*), max_pids * 4)
+  return results if bytes_used <= 0
+
+  count = bytes_used // 4
+  info = Pointer(UInt8).malloc(SIZEOF_TASKALLINFO.to_u64)
+  sock = Pointer(UInt8).malloc(SIZEOF_SOCKET_FDINFO.to_u64)
+  max_fds = 2048
+  fds_buf = Pointer(UInt8).malloc((max_fds * SIZEOF_PROC_FDINFO).to_u64)
+
+  i = 0
+  while i < count
+    pid = pids[i]
+    if pid > 0
+      fds_bytes = LibC.proc_pidinfo(pid, PROC_PIDLISTFDS, 0_u64, fds_buf.as(Void*), max_fds * SIZEOF_PROC_FDINFO)
+      if fds_bytes > 0
+        nfds = fds_bytes // SIZEOF_PROC_FDINFO
+        matched = false
+        j = 0
+        while j < nfds && !matched
+          off = j * SIZEOF_PROC_FDINFO
+          fd = read_i32(fds_buf, off)
+          fdtype = read_u32(fds_buf, off + 4)
+          if fdtype == PROX_FDTYPE_SOCKET
+            sgot = LibC.proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, sock.as(Void*), SIZEOF_SOCKET_FDINFO)
+            if sgot >= SIZEOF_SOCKET_FDINFO
+              fam = read_i32(sock, 184)
+              kind = read_i32(sock, 256)
+              if (fam == AF_INET || fam == AF_INET6) && (kind == SOCKINFO_TCP || kind == SOCKINFO_IN)
+                raw_port = read_i32(sock, 268)
+                lport = ntohs_i32(raw_port)
+                if lport == port
+                  matched = true
+                end
+              end
+            end
+          end
+          j = j + 1
+        end
+
+        results.push(read_proc_summary(pid, info)) if matched
+      end
+    end
+    i = i + 1
+  end
+
+  results
+end
+
+# Instant user-space open file lookup via libproc (no lsof spawn).
+pub def find_file_owners(query : String) : Array(ProcInfo)
+  results = Array(ProcInfo).new
+  return results if query.empty?
+
+  max_pids = 4096
+  pids = Pointer(Int32).malloc(max_pids.to_u64)
+  bytes_used = LibC.proc_listallpids(pids.as(Void*), max_pids * 4)
+  return results if bytes_used <= 0
+
+  count = bytes_used // 4
+  info = Pointer(UInt8).malloc(SIZEOF_TASKALLINFO.to_u64)
+  vnode = Pointer(UInt8).malloc(SIZEOF_VNODE_FDINFOWITHPATH.to_u64)
+  max_fds = 2048
+  fds_buf = Pointer(UInt8).malloc((max_fds * SIZEOF_PROC_FDINFO).to_u64)
+
+  i = 0
+  while i < count
+    pid = pids[i]
+    if pid > 0
+      fds_bytes = LibC.proc_pidinfo(pid, PROC_PIDLISTFDS, 0_u64, fds_buf.as(Void*), max_fds * SIZEOF_PROC_FDINFO)
+      if fds_bytes > 0
+        nfds = fds_bytes // SIZEOF_PROC_FDINFO
+        matched = false
+        j = 0
+        while j < nfds && !matched
+          off = j * SIZEOF_PROC_FDINFO
+          fd = read_i32(fds_buf, off)
+          fdtype = read_u32(fds_buf, off + 4)
+          if fdtype == PROX_FDTYPE_VNODE
+            vgot = LibC.proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, vnode.as(Void*), SIZEOF_VNODE_FDINFOWITHPATH)
+            if vgot >= SIZEOF_VNODE_FDINFOWITHPATH
+              path = read_cstr(vnode + 176, 1024)
+              if !path.empty? && path.includes?(query)
+                matched = true
+              end
+            end
+          end
+          j = j + 1
+        end
+
+        results.push(read_proc_summary(pid, info)) if matched
+      end
+    end
+    i = i + 1
+  end
+
+  results
+end
+
+# Sleeps for the given duration in milliseconds via poll(2).
+pub def sleep_ms(ms : Int32) : Void
+  LibC.poll(Pointer(Void).new(0_u64), 0_u64, ms)
+end
+
+# Sends a POSIX signal to a process (macOS: SIGTERM=15, SIGSTOP=17, SIGCONT=19).
+pub def send_signal(pid : Int32, sig : Int32) : Bool
+  return false if pid <= 1
+  LibC.kill(pid, sig) == 0
+end
+
+# Waits up to timeout_ms for a keypress (decodes arrow keys & PgUp/PgDn).
+pub def read_key(timeout_ms : Int32) : String | ::Nil
+  pfd = Pointer(UInt8).malloc(8_u64)
+  write_i32(pfd, 0, 0)     # STDIN_FILENO = 0
+  write_u16(pfd, 4, 1_u16) # POLLIN = 0x0001
+  write_u16(pfd, 6, 0_u16)
+  rc = LibC.poll(pfd.as(Void*), 1_u64, timeout_ms)
+  return nil if rc <= 0
+  buf = Pointer(UInt8).malloc(1_u64)
+  n = LibC.read(0, buf.as(Void*), 1_u64)
+  return nil if n <= 0_i64
+  first = buf[0]
+  if first == 27_u8
+    # Peek quickly for escape sequence (e.g. \e[A arrow key)
+    rc2 = LibC.poll(pfd.as(Void*), 1_u64, 25)
+    return "\e" if rc2 <= 0
+    n2 = LibC.read(0, buf.as(Void*), 1_u64)
+    return "\e" if n2 <= 0_i64
+    if buf[0] == '['.ord.to_u8
+      rc3 = LibC.poll(pfd.as(Void*), 1_u64, 25)
+      return "\e" if rc3 <= 0
+      n3 = LibC.read(0, buf.as(Void*), 1_u64)
+      return "\e" if n3 <= 0_i64
+      ch3 = buf[0]
+      if ch3 == 'A'.ord.to_u8
+        return "UP"
+      elsif ch3 == 'B'.ord.to_u8
+        return "DOWN"
+      elsif ch3 == 'C'.ord.to_u8
+        return "RIGHT"
+      elsif ch3 == 'D'.ord.to_u8
+        return "LEFT"
+      elsif ch3 == '5'.ord.to_u8
+        LibC.poll(pfd.as(Void*), 1_u64, 15)
+        LibC.read(0, buf.as(Void*), 1_u64)
+        return "PGUP"
+      elsif ch3 == '6'.ord.to_u8
+        LibC.poll(pfd.as(Void*), 1_u64, 15)
+        LibC.read(0, buf.as(Void*), 1_u64)
+        return "PGDN"
+      end
+    end
+    return "\e"
+  end
+  first.chr.to_s
+end
+
+def read_sysctl_string(name : String) : String
+  size = 0_u64
+  rc = LibC.sysctlbyname(name.to_unsafe, Pointer(Void).new(0_u64), pointerof(size), Pointer(Void).new(0_u64), 0_u64)
+  return "" if rc != 0 || size == 0_u64
+  buf = Pointer(UInt8).malloc(size + 1_u64)
+  rc = LibC.sysctlbyname(name.to_unsafe, buf.as(Void*), pointerof(size), Pointer(Void).new(0_u64), 0_u64)
+  return "" if rc != 0
+  read_cstr(buf, size.to_i32)
+end
+
+def read_sysctl_u64(name : String) : UInt64
+  val = 0_u64
+  size = 8_u64
+  rc = LibC.sysctlbyname(name.to_unsafe, pointerof(val).as(Void*), pointerof(size), Pointer(Void).new(0_u64), 0_u64)
+  return 0_u64 if rc != 0
+  val
+end
+
+def read_sysctl_i32(name : String) : Int32
+  val = 0
+  size = 4_u64
+  rc = LibC.sysctlbyname(name.to_unsafe, pointerof(val).as(Void*), pointerof(size), Pointer(Void).new(0_u64), 0_u64)
+  return 0 if rc != 0
+  val
+end
+
+def cf_dict_i64(dict : Void*, key_name : String) : Int64
+  key = LibCF.CFStringCreateWithCString(Pointer(Void).new(0_u64), key_name.to_unsafe, CF_STRING_ENCODING_UTF8)
+  return 0_i64 if key.address == 0_u64
+  defer LibCF.CFRelease(key)
+  num = LibCF.CFDictionaryGetValue(dict, key)
+  return 0_i64 if num.address == 0_u64
+  val = 0_i64
+  ok = LibCF.CFNumberGetValue(num, CF_NUMBER_SINT64_TYPE, pointerof(val).as(Void*))
+  ok != 0_u8 ? val : 0_i64
+end
+
+def iokit_entry_i64(entry : UInt32, key_name : String) : Int64
+  key = LibCF.CFStringCreateWithCString(Pointer(Void).new(0_u64), key_name.to_unsafe, CF_STRING_ENCODING_UTF8)
+  return -1_i64 if key.address == 0_u64
+  defer LibCF.CFRelease(key)
+  num = LibIOKit.IORegistryEntryCreateCFProperty(entry, key, Pointer(Void).new(0_u64), 0_u32)
+  return -1_i64 if num.address == 0_u64
+  defer LibCF.CFRelease(num)
+  val = 0_i64
+  ok = LibCF.CFNumberGetValue(num, CF_NUMBER_SINT64_TYPE, pointerof(val).as(Void*))
+  ok != 0_u8 ? val : -1_i64
+end
+
+def iokit_entry_bool(entry : UInt32, key_name : String) : Bool
+  key = LibCF.CFStringCreateWithCString(Pointer(Void).new(0_u64), key_name.to_unsafe, CF_STRING_ENCODING_UTF8)
+  return false if key.address == 0_u64
+  defer LibCF.CFRelease(key)
+  obj = LibIOKit.IORegistryEntryCreateCFProperty(entry, key, Pointer(Void).new(0_u64), 0_u32)
+  return false if obj.address == 0_u64
+  defer LibCF.CFRelease(obj)
+  return false if LibCF.CFGetTypeID(obj) != LibCF.CFBooleanGetTypeID
+  LibCF.CFBooleanGetValue(obj) != 0_u8
+end
+
+def split_pe_avgs(core_pcts : Array(Float64), p_count : Int32, e_count : Int32) : Tuple(Float64, Float64)
+  n = core_pcts.size
+  return {0.0, 0.0} if n == 0 || (p_count <= 0 && e_count <= 0)
+  # On Apple Silicon mach processor list, E-cores come first, then P-cores.
+  e_end = e_count > n ? n : e_count
+  e_sum = 0.0
+  e_n = 0
+  i = 0
+  while i < e_end
+    e_sum = e_sum + core_pcts[i]
+    e_n = e_n + 1
+    i = i + 1
+  end
+  p_sum = 0.0
+  p_n = 0
+  while i < n
+    p_sum = p_sum + core_pcts[i]
+    p_n = p_n + 1
+    i = i + 1
+  end
+  e_avg = e_n > 0 ? e_sum / e_n.to_f64 : 0.0
+  p_avg = p_n > 0 ? p_sum / p_n.to_f64 : 0.0
+  {p_avg, e_avg}
+end
+
+def read_cstr(ptr : UInt8*, max_len : Int32) : String
+  len = 0
+  while len < max_len && ptr[len] != 0_u8
+    len = len + 1
+  end
+  return "" if len == 0
+  String.new(len) do |dest|
+    k = 0
+    while k < len
+      dest[k] = ptr[k]
+      k = k + 1
+    end
+  end
+end
+
+def read_u32(ptr : UInt8*, offset : Int32) : UInt32
+  p = (ptr + offset).as(UInt32*)
+  p.value
+end
+
+def read_i32(ptr : UInt8*, offset : Int32) : Int32
+  p = (ptr + offset).as(Int32*)
+  p.value
+end
+
+def read_u64(ptr : UInt8*, offset : Int32) : UInt64
+  p = (ptr + offset).as(UInt64*)
+  p.value
+end
+
+def read_i64(ptr : UInt8*, offset : Int32) : Int64
+  p = (ptr + offset).as(Int64*)
+  p.value
+end
+
+def read_ptr(ptr : UInt8*, offset : Int32) : UInt8*
+  p = (ptr + offset).as(UInt8**)
+  p.value
+end
+
+def write_i32(ptr : UInt8*, offset : Int32, val : Int32) : Void
+  p = (ptr + offset).as(Int32*)
+  p.value = val
+end
+
+def write_u16(ptr : UInt8*, offset : Int32, val : UInt16) : Void
+  p = (ptr + offset).as(UInt16*)
+  p.value = val
+end
+
+def ntohs_i32(raw : Int32) : Int32
+  low = raw & 0xFFFF
+  ((low & 0xFF) << 8) | ((low >> 8) & 0xFF)
+end

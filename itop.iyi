@@ -1,0 +1,347 @@
+module itop
+
+import std/term::{Term}
+import std/time::{Time}
+import src/core/snapshot::{ProcInfo, format_bytes}
+import src/core/history::{History, SORT_CPU, SORT_GROWTH, SORT_MEM}
+import src/sys/darwin::{Collector, find_file_owners, find_port_owners, read_key, send_signal, sleep_ms}
+import src/ui/themes::{theme_at, theme_count}
+import src/ui/render::{DiffRenderer, UiState, build_frame, visible_procs}
+
+SIGTERM = 15
+SIGSTOP = 17
+SIGCONT = 19
+
+def run_once(size_arg : String = "") : Void
+  collector = Collector.new
+  history = History.new(3600)
+  state = UiState.new
+  history.push(collector.sample)
+  sleep_ms(400)
+  snap = collector.sample
+  history.push(snap)
+  rows, cols = parse_size_arg(size_arg) || Term.size || {36, 120}
+  lines = build_frame(snap, history, state, rows, cols)
+  i = 0
+  while i < lines.size
+    puts lines[i]
+    i = i + 1
+  end
+end
+
+def parse_size_arg(size_arg : String) : Tuple(Int32, Int32) | ::Nil
+  return nil if size_arg.empty?
+  parts = size_arg.split('x')
+  return nil if parts.size != 2
+  cols = parts[0].to_i?
+  rows = parts[1].to_i?
+  return nil if cols.nil? || rows.nil? || cols < 60 || rows < 18
+  {rows, cols}
+end
+
+def run_port_cli(port_str : String) : Void
+  port = port_str.to_i?
+  if port.nil? || port <= 0 || port > 65535
+    puts "itop: invalid port '#{port_str}'"
+    return
+  end
+  owners = find_port_owners(port)
+  if owners.empty?
+    puts "No process owned by this user found listening on port :#{port}"
+    return
+  end
+  puts "Processes holding port :#{port}:"
+  i = 0
+  while i < owners.size
+    p = owners[i]
+    puts "  PID #{p.pid}  #{p.name}  (#{format_bytes(p.rss_bytes)}, #{p.threads} threads)"
+    i = i + 1
+  end
+end
+
+def run_file_cli(query : String) : Void
+  owners = find_file_owners(query)
+  if owners.empty?
+    puts "No accessible process found with '#{query}' open"
+    return
+  end
+  puts "Processes holding '#{query}':"
+  i = 0
+  while i < owners.size
+    p = owners[i]
+    puts "  PID #{p.pid}  #{p.name}  (#{format_bytes(p.rss_bytes)}, #{p.threads} threads)"
+    i = i + 1
+  end
+end
+
+def restore_term : Void
+  print("\e[?25h\e[?1049l\e[0m")
+  STDOUT.flush
+end
+
+def step_time_travel(state : UiState, history : History, delta : Int32) : Void
+  n = history.size
+  return if n <= 0
+  cur = state.time_travel? ? state.time_travel_idx : (n - 1)
+  nxt = cur + delta
+  if nxt >= n - 1
+    state.time_travel_idx = -1
+  elsif nxt < 0
+    state.time_travel_idx = 0
+  else
+    state.time_travel_idx = nxt
+  end
+end
+
+def run_interactive : Void
+  collector = Collector.new
+  history = History.new(3600)
+  state = UiState.new
+  renderer = DiffRenderer.new
+
+  history.push(collector.sample)
+
+  print("\e[?1049h\e[?25l")
+  STDOUT.flush
+  defer restore_term
+
+  running = true
+  last_sample_ns = Time.monotonic.total_nanoseconds.to_u64
+  sample_interval_ns = 1_000_000_000_u64
+
+  Term.raw do
+    while running
+      now_ns = Time.monotonic.total_nanoseconds.to_u64
+      if !state.paused && now_ns >= last_sample_ns + sample_interval_ns
+        history.push(collector.sample)
+        last_sample_ns = now_ns
+      end
+
+      active_snap = if state.time_travel?
+                      history.at(state.time_travel_idx) || history.latest
+                    else
+                      history.latest
+                    end
+
+      if !active_snap.nil?
+        rows, cols = Term.size || {36, 120}
+        lines = build_frame(active_snap, history, state, rows, cols)
+        renderer.draw(lines)
+      end
+
+      key = read_key(120)
+      if !key.nil? && !active_snap.nil?
+        if state.confirm_action?
+          if key == "y" || key == "Y"
+            ok = send_signal(state.confirm_pid, state.confirm_sig)
+            if ok
+              state.status_msg = "Sent #{state.confirm_label} to PID #{state.confirm_pid} (#{state.confirm_name})"
+            else
+              state.status_msg = "Failed #{state.confirm_label} on PID #{state.confirm_pid} (permission denied?)"
+            end
+          else
+            state.status_msg = "Cancelled #{state.confirm_label}"
+          end
+          state.confirm_pid = -1
+          state.confirm_name = ""
+          state.confirm_sig = 0
+          state.confirm_label = ""
+        elsif state.filter_mode
+          if key == "\e"
+            state.filter_mode = false
+            state.filter_query = ""
+            state.selected_idx = 0
+          elsif key == "\r" || key == "\n"
+            state.filter_mode = false
+          elsif key == "\x7f" || key == "\b"
+            if state.filter_query.size > 0
+              state.filter_query = state.filter_query[0, state.filter_query.size - 1]
+              state.selected_idx = 0
+            end
+          elsif key.size == 1 && key[0] >= ' '
+            state.filter_query = state.filter_query + key
+            state.selected_idx = 0
+          end
+        elsif state.port_mode
+          if key == "\e"
+            state.port_mode = false
+            state.port_input = ""
+          elsif key == "\r" || key == "\n"
+            port = state.port_input.to_i?
+            if !port.nil? && port > 0 && port <= 65535
+              owners = find_port_owners(port)
+              state.search_title = "port :#{port}"
+              state.search_results = owners
+            else
+              state.status_msg = "Invalid port: '#{state.port_input}'"
+            end
+            state.port_mode = false
+            state.port_input = ""
+          elsif key == "\x7f" || key == "\b"
+            if state.port_input.size > 0
+              state.port_input = state.port_input[0, state.port_input.size - 1]
+            end
+          elsif key.size == 1 && key[0] >= '0' && key[0] <= '9'
+            state.port_input = state.port_input + key
+          end
+        elsif state.file_mode
+          if key == "\e"
+            state.file_mode = false
+            state.file_input = ""
+          elsif key == "\r" || key == "\n"
+            if !state.file_input.empty?
+              owners = find_file_owners(state.file_input)
+              state.search_title = "file '#{state.file_input}'"
+              state.search_results = owners
+            end
+            state.file_mode = false
+            state.file_input = ""
+          elsif key == "\x7f" || key == "\b"
+            if state.file_input.size > 0
+              state.file_input = state.file_input[0, state.file_input.size - 1]
+            end
+          elsif key.size == 1 && key[0] >= ' '
+            state.file_input = state.file_input + key
+          end
+        else
+          if !state.status_msg.empty?
+            state.status_msg = ""
+          end
+
+          if key == "q" || key == "Q" || key == "\x03"
+            running = false
+          elsif key == "UP" || key == "k" || key == "K"
+            state.selected_idx = state.selected_idx - 1 if state.selected_idx > 0
+          elsif key == "DOWN" || key == "j" || key == "J"
+            state.selected_idx = state.selected_idx + 1
+          elsif key == "PGUP"
+            nxt = state.selected_idx - 10
+            state.selected_idx = nxt < 0 ? 0 : nxt
+          elsif key == "PGDN"
+            state.selected_idx = state.selected_idx + 10
+          elsif key == "\r" || key == "\n"
+            state.show_details = !state.show_details
+          elsif key == "x" || key == "X"
+            vis = visible_procs(active_snap, state)
+            if state.selected_idx >= 0 && state.selected_idx < vis.size
+              target = vis[state.selected_idx]
+              state.confirm_pid = target.pid
+              state.confirm_name = target.name
+              state.confirm_sig = SIGTERM
+              state.confirm_label = "SIGTERM"
+            end
+          elsif key == "s" || key == "S"
+            vis = visible_procs(active_snap, state)
+            if state.selected_idx >= 0 && state.selected_idx < vis.size
+              target = vis[state.selected_idx]
+              state.confirm_pid = target.pid
+              state.confirm_name = target.name
+              state.confirm_sig = SIGSTOP
+              state.confirm_label = "SIGSTOP"
+            end
+          elsif key == "r" || key == "R"
+            vis = visible_procs(active_snap, state)
+            if state.selected_idx >= 0 && state.selected_idx < vis.size
+              target = vis[state.selected_idx]
+              ok = send_signal(target.pid, SIGCONT)
+              state.status_msg = ok ? "Sent SIGCONT to PID #{target.pid} (#{target.name})" : "Failed SIGCONT on PID #{target.pid}"
+            end
+          elsif key == " "
+            state.paused = !state.paused
+          elsif key == "["
+            step_time_travel(state, history, -5)
+          elsif key == "]"
+            step_time_travel(state, history, 5)
+          elsif key == "{"
+            step_time_travel(state, history, -60)
+          elsif key == "}"
+            step_time_travel(state, history, 60)
+          elsif key == "b" || key == "B"
+            if state.time_travel?
+              state.time_travel_idx = -1
+            else
+              idx = history.busiest_index
+              state.time_travel_idx = idx if idx >= 0
+            end
+          elsif key == "e" || key == "E"
+            state.tree_mode = !state.tree_mode
+            state.show_events = false
+            state.selected_idx = 0
+          elsif key == "a" || key == "A"
+            state.show_events = !state.show_events
+            state.search_title = ""
+            state.search_results = Array(ProcInfo).new
+          elsif key == "c" || key == "C"
+            state.sort_mode = SORT_CPU
+            state.tree_mode = false
+            state.show_events = false
+            state.search_title = ""
+          elsif key == "m" || key == "M"
+            state.sort_mode = SORT_MEM
+            state.tree_mode = false
+            state.show_events = false
+            state.search_title = ""
+          elsif key == "d" || key == "D"
+            state.sort_mode = SORT_GROWTH
+            state.tree_mode = false
+            state.show_events = false
+            state.search_title = ""
+          elsif key == "/"
+            state.filter_mode = true
+            state.show_events = false
+            state.search_title = ""
+          elsif key == ":"
+            state.port_mode = true
+            state.port_input = ""
+          elsif key == "f" || key == "F"
+            state.file_mode = true
+            state.file_input = ""
+          elsif key == "T" || key == "t"
+            state.theme_idx = (state.theme_idx + 1) % theme_count
+            state.status_msg = "Theme: #{theme_at(state.theme_idx).name}"
+            renderer.invalidate
+          elsif key == "\e"
+            if state.has_search_results?
+              state.search_title = ""
+              state.search_results = Array(ProcInfo).new
+            elsif state.show_details
+              state.show_details = false
+            elsif state.show_events
+              state.show_events = false
+            elsif state.time_travel?
+              state.time_travel_idx = -1
+            elsif !state.filter_query.empty?
+              state.filter_query = ""
+              state.selected_idx = 0
+            end
+            state.status_msg = ""
+          end
+        end
+      end
+    end
+  end
+end
+
+args = Program.args
+if args.size >= 1 && args[0] == "--once"
+  size_arg = args.size >= 2 ? args[1] : ""
+  run_once(size_arg)
+elsif args.size >= 2 && args[0] == "--port"
+  run_port_cli(args[1])
+elsif args.size >= 2 && args[0] == "--file"
+  run_file_cli(args[1])
+elsif args.size >= 1 && (args[0] == "--help" || args[0] == "-h")
+  puts "itop — macOS system monitor written in iyi"
+  puts ""
+  puts "Usage:"
+  puts "  itop                   Launch interactive monitor"
+  puts "  itop --once [WxH]      Print one snapshot frame and exit"
+  puts "  itop --port PORT       Find which process holds a TCP port"
+  puts "  itop --file PATH       Find which process has a file open"
+else
+  if Term.tty?(STDIN) && Term.tty?(STDOUT)
+    run_interactive
+  else
+    run_once
+  end
+end

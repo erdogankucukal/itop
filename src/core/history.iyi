@@ -1,0 +1,296 @@
+module src/core/history
+
+import src/core/snapshot::{ProcEvent, ProcInfo, Snapshot}
+
+pub SORT_CPU    = 0
+pub SORT_MEM    = 1
+pub SORT_GROWTH = 2
+
+pub class History
+  getter samples : Array(Snapshot)
+  getter max_samples : Int32
+  getter events : Array(ProcEvent)
+  @max_events : Int32
+
+  def initialize(@max_samples : Int32 = 3600)
+    @samples = Array(Snapshot).new
+    @events = Array(ProcEvent).new
+    @max_events = 60
+  end
+
+  def push(snap : Snapshot) : Void
+    if !@samples.empty?
+      prev = @samples[@samples.size - 1]
+      record_events(prev, snap)
+      @samples[@samples.size - 1] = compact_snapshot(prev)
+    end
+    if @samples.size >= @max_samples
+      @samples.shift
+    end
+    @samples.push(snap)
+  end
+
+  def record_events(prev : Snapshot, curr : Snapshot) : Void
+    prev_map = Hash(Int32, String).new
+    i = 0
+    while i < prev.procs.size
+      p = prev.procs[i]
+      prev_map[p.pid] = p.name
+      i = i + 1
+    end
+
+    curr_map = Hash(Int32, String).new
+    i = 0
+    while i < curr.procs.size
+      p = curr.procs[i]
+      curr_map[p.pid] = p.name
+      if !prev_map.has_key?(p.pid)
+        push_event(ProcEvent.new(curr.timestamp_s, "START", p.pid, p.name))
+      end
+      i = i + 1
+    end
+
+    i = 0
+    while i < prev.procs.size
+      p = prev.procs[i]
+      if !curr_map.has_key?(p.pid)
+        push_event(ProcEvent.new(curr.timestamp_s, "EXIT", p.pid, p.name))
+      end
+      i = i + 1
+    end
+  end
+
+  def push_event(ev : ProcEvent) : Void
+    if @events.size >= @max_events
+      @events.shift
+    end
+    @events.push(ev)
+  end
+
+  def size : Int32
+    @samples.size
+  end
+
+  def latest : Snapshot | ::Nil
+    return nil if @samples.empty?
+    @samples[@samples.size - 1]
+  end
+
+  def at(index : Int32) : Snapshot | ::Nil
+    return nil if index < 0 || index >= @samples.size
+    @samples[index]
+  end
+
+  # Returns the index of the sample with the highest CPU usage.
+  def busiest_index : Int32
+    return -1 if @samples.empty?
+    best_idx = 0
+    best_cpu = @samples[0].cpu.total_pct
+    i = 1
+    while i < @samples.size
+      c = @samples[i].cpu.total_pct
+      if c > best_cpu
+        best_cpu = c
+        best_idx = i
+      end
+      i = i + 1
+    end
+    best_idx
+  end
+end
+
+def compact_snapshot(snap : Snapshot) : Snapshot
+  return snap if snap.procs.size <= 35
+  kept = Array(ProcInfo).new
+  seen = Hash(Int32, Bool).new
+
+  add_top(kept, seen, sort_procs(snap.procs, SORT_CPU), 20)
+  add_top(kept, seen, sort_procs(snap.procs, SORT_MEM), 10)
+  add_top(kept, seen, sort_procs(snap.procs, SORT_GROWTH), 8)
+
+  Snapshot.new(
+    snap.timestamp_s,
+    snap.uptime_s,
+    snap.hostname,
+    snap.cpu_brand,
+    snap.load1,
+    snap.load5,
+    snap.load15,
+    snap.cpu,
+    snap.mem,
+    snap.disk,
+    snap.net,
+    kept,
+    snap.gpu,
+    snap.battery
+  )
+end
+
+def add_top(
+  kept : Array(ProcInfo),
+  seen : Hash(Int32, Bool),
+  sorted : Array(ProcInfo),
+  limit : Int32,
+) : Void
+  n = sorted.size < limit ? sorted.size : limit
+  i = 0
+  while i < n
+    p = sorted[i]
+    if !seen.has_key?(p.pid)
+      seen[p.pid] = true
+      kept.push(p)
+    end
+    i = i + 1
+  end
+end
+
+pub def sort_procs(procs : Array(ProcInfo), mode : Int32) : Array(ProcInfo)
+  result = Array(ProcInfo).new
+  i = 0
+  while i < procs.size
+    result.push(procs[i])
+    i = i + 1
+  end
+
+  # Simple insertion/selection sort for top-N view without extra trait plumbing.
+  n = result.size
+  i = 0
+  while i < n
+    best = i
+    j = i + 1
+    while j < n
+      if proc_better?(result[j], result[best], mode)
+        best = j
+      end
+      j = j + 1
+    end
+    if best != i
+      tmp = result[i]
+      result[i] = result[best]
+      result[best] = tmp
+    end
+    i = i + 1
+  end
+  result
+end
+
+def proc_better?(a : ProcInfo, b : ProcInfo, mode : Int32) : Bool
+  case mode
+  when SORT_MEM
+    if a.rss_bytes != b.rss_bytes
+      a.rss_bytes > b.rss_bytes
+    else
+      a.cpu_pct > b.cpu_pct
+    end
+  when SORT_GROWTH
+    if a.rss_delta_bytes != b.rss_delta_bytes
+      a.rss_delta_bytes > b.rss_delta_bytes
+    else
+      a.rss_bytes > b.rss_bytes
+    end
+  else
+    if a.cpu_pct != b.cpu_pct
+      a.cpu_pct > b.cpu_pct
+    else
+      a.rss_bytes > b.rss_bytes
+    end
+  end
+end
+
+pub def sort_mode_label(mode : Int32) : String
+  case mode
+  when SORT_MEM    then "MEM"
+  when SORT_GROWTH then "GROWTH"
+  else                  "CPU"
+  end
+end
+
+pub struct TreeRow
+  getter proc : ProcInfo
+  getter prefix : String
+
+  def initialize(@proc : ProcInfo, @prefix : String)
+  end
+end
+
+# Case-insensitive filter by process name or PID substring.
+pub def filter_procs(procs : Array(ProcInfo), query : String) : Array(ProcInfo)
+  return procs if query.empty?
+  q = query.downcase
+  out_list = Array(ProcInfo).new
+  i = 0
+  while i < procs.size
+    p = procs[i]
+    if p.name.downcase.includes?(q) || p.pid.to_s.includes?(q)
+      out_list.push(p)
+    end
+    i = i + 1
+  end
+  out_list
+end
+
+# Builds a display-ordered process tree using parent PID (ppid).
+pub def build_proc_tree(procs : Array(ProcInfo)) : Array(TreeRow)
+  by_pid = Hash(Int32, ProcInfo).new
+  children = Hash(Int32, Array(ProcInfo)).new
+  i = 0
+  while i < procs.size
+    p = procs[i]
+    by_pid[p.pid] = p
+    i = i + 1
+  end
+
+  roots = Array(ProcInfo).new
+  i = 0
+  while i < procs.size
+    p = procs[i]
+    if p.ppid <= 0 || p.ppid == p.pid || !by_pid.has_key?(p.ppid)
+      roots.push(p)
+    else
+      if !children.has_key?(p.ppid)
+        children[p.ppid] = Array(ProcInfo).new
+      end
+      children[p.ppid].push(p)
+    end
+    i = i + 1
+  end
+
+  rows = Array(TreeRow).new
+  sorted_roots = sort_procs(roots, SORT_CPU)
+  i = 0
+  while i < sorted_roots.size
+    append_tree_node(rows, children, sorted_roots[i], "", true, true, 0)
+    i = i + 1
+  end
+  rows
+end
+
+def append_tree_node(
+  rows : Array(TreeRow),
+  children : Hash(Int32, Array(ProcInfo)),
+  node : ProcInfo,
+  indent : String,
+  is_last : Bool,
+  is_root : Bool,
+  depth : Int32,
+) : Void
+  return if depth > 12
+  prefix = if is_root
+             ""
+           else
+             indent + (is_last ? "└─" : "├─")
+           end
+  rows.push(TreeRow.new(node, prefix))
+  return if !children.has_key?(node.pid)
+  kids = sort_procs(children[node.pid], SORT_CPU)
+  next_indent = if is_root
+                  ""
+                else
+                  indent + (is_last ? "  " : "│ ")
+                end
+  i = 0
+  while i < kids.size
+    append_tree_node(rows, children, kids[i], next_indent, i == kids.size - 1, false, depth + 1)
+    i = i + 1
+  end
+end
