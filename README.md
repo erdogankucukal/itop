@@ -6,6 +6,12 @@ A fast, single-binary, `btop`/`wtop`-style terminal system monitor for **macOS (
 
 Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external packages, zero subprocesses, and **no `sudo` required**.
 
+![itop screenshot](docs/screenshot.png)
+
+## Demo
+
+![itop demo — live, time travel, process tree, and themes](docs/demo.gif)
+
 ---
 
 ## Measured Footprint (Apple M3 Pro, 120x36 PTY, 60s run)
