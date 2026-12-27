@@ -2,11 +2,11 @@ module itop
 
 import std/term::{Term}
 import std/time::{Time}
-import src/core/snapshot::{ProcInfo, format_bytes}
+import src/core/snapshot::{ProcInfo, Snapshot, format_bytes}
 import src/core/history::{History, SORT_CPU, SORT_GROWTH, SORT_MEM}
 import src/sys/darwin::{Collector, find_file_owners, find_port_owners, read_key, send_signal, sleep_ms}
 import src/ui/themes::{theme_at, theme_count}
-import src/ui/render::{DiffRenderer, UiState, build_frame, visible_procs}
+import src/ui/render::{DiffRenderer, UiState, build_frame, resolve_selected_index, visible_procs}
 
 SIGTERM = 15
 SIGSTOP = 17
@@ -77,6 +77,31 @@ end
 def restore_term : Void
   print("\e[?25h\e[?1049l\e[0m")
   STDOUT.flush
+end
+
+def move_selection(active_snap : Snapshot, state : UiState, delta : Int32) : Void
+  vis = visible_procs(active_snap, state)
+  return if vis.empty?
+  cur = resolve_selected_index(vis, state)
+  nxt = cur + delta
+  nxt = 0 if nxt < 0
+  nxt = vis.size - 1 if nxt >= vis.size
+  state.selected_idx = nxt
+  state.selected_pid = vis[nxt].pid
+end
+
+def current_target(active_snap : Snapshot, state : UiState) : ProcInfo | ::Nil
+  vis = visible_procs(active_snap, state)
+  return nil if vis.empty?
+  if state.selected_pid > 0
+    i = 0
+    while i < vis.size
+      return vis[i] if vis[i].pid == state.selected_pid
+      i = i + 1
+    end
+  end
+  idx = resolve_selected_index(vis, state)
+  (idx >= 0 && idx < vis.size) ? vis[idx] : nil
 end
 
 def step_time_travel(state : UiState, history : History, delta : Int32) : Void
@@ -211,38 +236,40 @@ def run_interactive : Void
           if key == "q" || key == "Q" || key == "\x03"
             running = false
           elsif key == "UP" || key == "k" || key == "K"
-            state.selected_idx = state.selected_idx - 1 if state.selected_idx > 0
+            move_selection(active_snap, state, -1)
           elsif key == "DOWN" || key == "j" || key == "J"
-            state.selected_idx = state.selected_idx + 1
+            move_selection(active_snap, state, 1)
           elsif key == "PGUP"
-            nxt = state.selected_idx - 10
-            state.selected_idx = nxt < 0 ? 0 : nxt
+            move_selection(active_snap, state, -10)
           elsif key == "PGDN"
-            state.selected_idx = state.selected_idx + 10
+            move_selection(active_snap, state, 10)
           elsif key == "\r" || key == "\n"
-            state.show_details = !state.show_details
+            if !state.show_details
+              target = current_target(active_snap, state)
+              state.selected_pid = target.pid if !target.nil?
+              state.show_details = true
+            else
+              state.show_details = false
+            end
           elsif key == "x" || key == "X"
-            vis = visible_procs(active_snap, state)
-            if state.selected_idx >= 0 && state.selected_idx < vis.size
-              target = vis[state.selected_idx]
+            target = current_target(active_snap, state)
+            if !target.nil?
               state.confirm_pid = target.pid
               state.confirm_name = target.name
               state.confirm_sig = SIGTERM
               state.confirm_label = "SIGTERM"
             end
           elsif key == "s" || key == "S"
-            vis = visible_procs(active_snap, state)
-            if state.selected_idx >= 0 && state.selected_idx < vis.size
-              target = vis[state.selected_idx]
+            target = current_target(active_snap, state)
+            if !target.nil?
               state.confirm_pid = target.pid
               state.confirm_name = target.name
               state.confirm_sig = SIGSTOP
               state.confirm_label = "SIGSTOP"
             end
           elsif key == "r" || key == "R"
-            vis = visible_procs(active_snap, state)
-            if state.selected_idx >= 0 && state.selected_idx < vis.size
-              target = vis[state.selected_idx]
+            target = current_target(active_snap, state)
+            if !target.nil?
               ok = send_signal(target.pid, SIGCONT)
               state.status_msg = ok ? "Sent SIGCONT to PID #{target.pid} (#{target.name})" : "Failed SIGCONT on PID #{target.pid}"
             end

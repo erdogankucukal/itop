@@ -13,6 +13,7 @@ pub class UiState
   property time_travel_idx : Int32 # -1 means live
   property paused : Bool
   property selected_idx : Int32
+  property selected_pid : Int32
   property scroll_offset : Int32
   property tree_mode : Bool
   property show_events : Bool
@@ -37,6 +38,7 @@ pub class UiState
     @time_travel_idx = -1
     @paused = false
     @selected_idx = 0
+    @selected_pid = -1
     @scroll_offset = 0
     @tree_mode = false
     @show_events = false
@@ -108,6 +110,28 @@ pub class DiffRenderer
     end
     @prev_lines = lines
   end
+end
+
+pub def resolve_selected_index(vis : Array(ProcInfo), state : UiState) : Int32
+  return 0 if vis.empty?
+  if state.selected_pid > 0
+    i = 0
+    while i < vis.size
+      return i if vis[i].pid == state.selected_pid
+      i = i + 1
+    end
+  end
+  clamp_sel(state.selected_idx, vis.size)
+end
+
+def find_proc_by_pid(procs : Array(ProcInfo), pid : Int32) : ProcInfo | ::Nil
+  return nil if pid <= 0
+  i = 0
+  while i < procs.size
+    return procs[i] if procs[i].pid == pid
+    i = i + 1
+  end
+  nil
 end
 
 pub def visible_procs(snap : Snapshot, state : UiState) : Array(ProcInfo)
@@ -545,11 +569,21 @@ def build_processes_panel(
   if state.tree_mode
     tree = build_proc_tree(filtered)
     total = tree.size
-    sel = clamp_sel(state.selected_idx, total)
+    vis_list = Array(ProcInfo).new
+    k = 0
+    while k < total
+      vis_list.push(tree[k].proc)
+      k = k + 1
+    end
+    sel = resolve_selected_index(vis_list, state)
     off = adjust_scroll(state.scroll_offset, sel, list_h, total)
     state.selected_idx = sel
     state.scroll_offset = off
-    selected_proc = (sel >= 0 && sel < total) ? tree[sel].proc : nil
+    if state.selected_pid > 0
+      selected_proc = find_proc_by_pid(snap.procs, state.selected_pid)
+    elsif sel >= 0 && sel < total
+      selected_proc = tree[sel].proc
+    end
 
     r = 0
     while r < list_h && off + r < total
@@ -563,7 +597,8 @@ def build_processes_panel(
                   pad_left(format_bytes(p.rss_bytes), 7) + " " +
                   pad_left(format_signed_bytes(p.rss_delta_bytes), 7) + " " +
                   pad_left(format_one_decimal(p.cpu_pct), 6)
-      if idx == sel
+      is_sel = state.selected_pid > 0 ? (p.pid == state.selected_pid) : (idx == sel)
+      if is_sel
         body.push(theme.chosen + fit_cell(plain_row, inner) + RESET)
       else
         cc = theme.load_pen(p.cpu_pct)
@@ -582,11 +617,15 @@ def build_processes_panel(
   else
     sorted = sort_procs(filtered, state.sort_mode)
     total = sorted.size
-    sel = clamp_sel(state.selected_idx, total)
+    sel = resolve_selected_index(sorted, state)
     off = adjust_scroll(state.scroll_offset, sel, list_h, total)
     state.selected_idx = sel
     state.scroll_offset = off
-    selected_proc = (sel >= 0 && sel < total) ? sorted[sel] : nil
+    if state.selected_pid > 0
+      selected_proc = find_proc_by_pid(snap.procs, state.selected_pid)
+    elsif sel >= 0 && sel < total
+      selected_proc = sorted[sel]
+    end
 
     r = 0
     while r < list_h && off + r < total
@@ -598,7 +637,8 @@ def build_processes_panel(
                   pad_left(format_bytes(p.rss_bytes), 7) + " " +
                   pad_left(format_signed_bytes(p.rss_delta_bytes), 7) + " " +
                   pad_left(format_one_decimal(p.cpu_pct), 6)
-      if idx == sel
+      is_sel = state.selected_pid > 0 ? (p.pid == state.selected_pid) : (idx == sel)
+      if is_sel
         body.push(theme.chosen + fit_cell(plain_row, inner) + RESET)
       else
         cc = theme.load_pen(p.cpu_pct)
@@ -632,7 +672,11 @@ def build_processes_panel(
       body.push("#{theme.dim}RAM #{theme.mem}#{format_bytes(sp.rss_bytes)}#{RESET}  #{theme.dim}Growth #{theme.warn}#{format_signed_bytes(sp.rss_delta_bytes)}#{RESET}")
       body.push("#{theme.dim}Actions: #{theme.text}x#{theme.dim} SIGTERM   #{theme.text}s#{theme.dim} SIGSTOP   #{theme.text}r#{theme.dim} SIGCONT   #{theme.text}Esc#{theme.dim} close#{RESET}")
     else
-      body.push("#{theme.dim}No process selected.#{RESET}")
+      if state.selected_pid > 0
+        body.push("#{theme.warn}Process PID #{state.selected_pid} is no longer running.#{RESET}")
+      else
+        body.push("#{theme.dim}No process selected.#{RESET}")
+      end
     end
   end
 
