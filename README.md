@@ -1,5 +1,7 @@
 # itop
 
+[![CI](https://github.com/erdogankucukal/itop/actions/workflows/ci.yml/badge.svg)](https://github.com/erdogankucukal/itop/actions/workflows/ci.yml)
+
 A fast, single-binary, `btop`/`wtop`-style terminal system monitor for **macOS (Apple Silicon)** written in [**iyi**](https://iyi.dev/).
 
 Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external packages, zero subprocesses, and **no `sudo` required**.
@@ -8,7 +10,7 @@ Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external
 
 ## Measured Footprint (Apple M3 Pro, 120x36 PTY, 60s run)
 
-- **Binary size:** `384 KB` (`Mach-O 64-bit executable arm64`)
+- **Binary size:** `401 KB` (`Mach-O 64-bit executable arm64`)
 - **CPU usage:** `0.59%` avg (`0.0%`–`1.0%`)
 - **Memory (RSS):** `13.7–15.8 MB` over a 60s interactive session (with historical snapshot compaction)
 - **Open FDs:** `7` (steady, no leaks)
@@ -26,7 +28,7 @@ Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external
 - **Memory:** active, wired, compressed, free breakdown + braille history graph via Mach `host_statistics64`
 - **Disk:** root `/` capacity bar (`statfs`) + live read/write throughput via `IOKit` (`IOBlockStorageDriver`)
 - **Network:** live `RX/TX` rates, 64-bit wrap-safe cumulative totals, and braille history graph via `getifaddrs`
-- **Time Travel:** rolling 1-hour history (up to `3600` frames; older frames compact to top CPU/MEM/growth processes to keep RAM bounded). Jump to peak with `b`, scrub with `[`/`]` (`±5s`) and `{`/`}` (`±60s`), or freeze with `Space`
+- **Time Travel:** rolling 1-hour history (up to `3600` frames; older frames compact to top CPU/MEM/growth processes to keep RAM bounded). Jump to peak with `b`, scrub with `[`/`]` (`±5s`) and `{`/`}` (`±60s`), or freeze with `Space` — with a bright vertical cursor (`│`) on the CPU, MEM, and NET braille graphs
 - **Developer Diagnostics:**
   - `:3000` (or `--port 3000`) — Find all processes holding a TCP port (`libproc`, no `lsof`)
   - `f` (or `--file .log`) — Find all processes with a matching open file (`libproc`, no `lsof`)
@@ -34,8 +36,8 @@ Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external
   - `a` — View recently started and exited processes (`START`/`EXIT`)
   - `e` — Toggle hierarchical process tree (`ppid`)
   - `/` — Filter processes by name or PID
-- **Process Controls:** select with `↑`/`↓` or `j`/`k` (`PgUp`/`PgDn`), inspect with `Enter`, and send `SIGTERM` (`x`) or `SIGSTOP` (`s`) with `[y/N]` confirmation, or `SIGCONT` (`r`)
-- **Diff-based renderer:** writes only changed terminal rows each frame
+- **Process Controls:** select with `↑`/`↓` or `j`/`k` (`PgUp`/`PgDn`), pin and inspect with `Enter` (selection and details stay locked to the chosen **PID** even as live sorting reorders the list), and send `SIGTERM` (`x`) or `SIGSTOP` (`s`) with `[y/N]` confirmation, or `SIGCONT` (`r`)
+- **Diff-based renderer:** writes only changed terminal rows each frame, with automatic clean redraw on terminal resize
 
 ---
 
@@ -66,11 +68,19 @@ Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external
 Requires [**iyi**](https://iyi.dev/) (`0.22.0+`) on macOS (`arm64`):
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
+git clone https://github.com/erdogankucukal/itop.git
+cd itop
+iyi build --release -o bin/itop itop.iyi
+```
+
+Checks and tests:
+
+```sh
 iyi fmt --check itop.iyi src/ tests/
 iyi check itop.iyi
 iyi vet itop.iyi
 iyi test
-iyi build --release -o bin/itop itop.iyi
 ```
 
 Usage:
@@ -107,6 +117,10 @@ itop/
 All `@[Unsafe]` bindings are isolated inside `src/sys/darwin.iyi`. `src/core/` and `src/ui/` are completely safe and operate only on plain snapshot structs.
 
 ---
+
+## Contributing
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Acknowledgements
 

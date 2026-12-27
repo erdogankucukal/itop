@@ -7,7 +7,7 @@ Guidance for Claude Code when working in `itop`.
 `itop` is a lightweight, `btop`-style terminal system monitor for **macOS** written in [**iyi**](https://iyi.dev/), inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop) and using [`canermastan/itui`](https://github.com/canermastan/itui) for the terminal UI.
 
 Target platform: **macOS on Apple Silicon (`arm64`)**.
-Current state: Working **v0.4** built with `iyi 0.22.0` (`bin/itop`, `384 KB` Mach-O arm64 binary, zero external dependencies, zero `sudo`). Uses `std/term` + a safe diff-based rounded-box & braille TrueColor renderer in `src/ui/render.iyi` with 6 themes in `src/ui/themes.iyi`.
+Current state: Working **v0.4** built with `iyi 0.22.0` (`bin/itop`, `401 KB` Mach-O arm64 binary, zero external dependencies, zero `sudo`). Uses `std/term` + a safe diff-based rounded-box & braille TrueColor renderer in `src/ui/render.iyi` with 6 themes in `src/ui/themes.iyi`.
 
 ## Core Design Principles
 
