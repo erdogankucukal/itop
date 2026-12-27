@@ -2,6 +2,7 @@ module itop
 
 import std/term::{Term}
 import std/time::{Time}
+import src/core/demo::{DemoCollector}
 import src/core/snapshot::{ProcInfo, Snapshot, format_bytes}
 import src/core/history::{History, SORT_CPU, SORT_GROWTH, SORT_MEM}
 import src/sys/darwin::{Collector, find_file_owners, find_port_owners, read_key, send_signal, sleep_ms}
@@ -114,13 +115,34 @@ def step_time_travel(state : UiState, history : History, delta : Int32) : Void
   end
 end
 
-def run_interactive : Void
+def run_demo_once(size_arg : String = "") : Void
+  demo = DemoCollector.new
+  history = History.new(3600)
+  state = UiState.new
+  demo.prime(history, 140)
+  snap = history.latest
+  return if snap.nil?
+  rows, cols = parse_size_arg(size_arg) || Term.size || {36, 120}
+  lines = build_frame(snap, history, state, rows, cols)
+  i = 0
+  while i < lines.size
+    puts lines[i]
+    i = i + 1
+  end
+end
+
+def run_interactive(demo_mode : Bool = false) : Void
   collector = Collector.new
+  demo = DemoCollector.new
   history = History.new(3600)
   state = UiState.new
   renderer = DiffRenderer.new
 
-  history.push(collector.sample)
+  if demo_mode
+    demo.prime(history, 140)
+  else
+    history.push(collector.sample)
+  end
 
   print("\e[?1049h\e[?25l")
   STDOUT.flush
@@ -134,7 +156,11 @@ def run_interactive : Void
     while running
       now_ns = Time.monotonic.total_nanoseconds.to_u64
       if !state.paused && now_ns >= last_sample_ns + sample_interval_ns
-        history.push(collector.sample)
+        if demo_mode
+          history.push(demo.sample)
+        else
+          history.push(collector.sample)
+        end
         last_sample_ns = now_ns
       end
 
@@ -353,7 +379,16 @@ def run_interactive : Void
 end
 
 args = Program.args
-if args.size >= 1 && args[0] == "--once"
+if args.size >= 1 && args[0] == "--demo"
+  if args.size >= 2 && args[1] == "--once"
+    size_arg = args.size >= 3 ? args[2] : ""
+    run_demo_once(size_arg)
+  elsif Term.tty?(STDIN) && Term.tty?(STDOUT)
+    run_interactive(true)
+  else
+    run_demo_once
+  end
+elsif args.size >= 1 && args[0] == "--once"
   size_arg = args.size >= 2 ? args[1] : ""
   run_once(size_arg)
 elsif args.size >= 2 && args[0] == "--port"
@@ -365,6 +400,8 @@ elsif args.size >= 1 && (args[0] == "--help" || args[0] == "-h")
   puts ""
   puts "Usage:"
   puts "  itop                   Launch interactive monitor"
+  puts "  itop --demo            Launch interactive demo with synthetic data"
+  puts "  itop --demo --once [WxH]  Render one synthetic screenshot frame"
   puts "  itop --once [WxH]      Print one snapshot frame and exit"
   puts "  itop --port PORT       Find which process holds a TCP port"
   puts "  itop --file PATH       Find which process has a file open"

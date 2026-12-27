@@ -10,7 +10,7 @@ Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external
 
 ## Measured Footprint (Apple M3 Pro, 120x36 PTY, 60s run)
 
-- **Binary size:** `401 KB` (`Mach-O 64-bit executable arm64`)
+- **Binary size:** `442 KB` (`Mach-O 64-bit executable arm64`)
 - **CPU usage:** `0.59%` avg (`0.0%`–`1.0%`)
 - **Memory (RSS):** `13.7–15.8 MB` over a 60s interactive session (with historical snapshot compaction)
 - **Open FDs:** `7` (steady, no leaks)
@@ -87,6 +87,8 @@ Usage:
 
 ```sh
 ./bin/itop
+./bin/itop --demo
+./bin/itop --demo --once 120x36
 ./bin/itop --once
 ./bin/itop --once 120x36
 ./bin/itop --port 3000

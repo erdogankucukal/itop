@@ -1,0 +1,140 @@
+module src/core/demo
+
+import src/core/snapshot::{BatteryMetrics, CpuMetrics, DiskMetrics, GpuMetrics, MemMetrics, NetMetrics, ProcInfo, Snapshot}
+import src/core/history::{History}
+
+# Pure synthetic Apple Silicon snapshots for privacy-safe screenshots and demos.
+pub class DemoCollector
+  @tick : Int64
+
+  def initialize
+    @tick = 0_i64
+  end
+
+  pub def prime(history : History, count : Int32 = 120) : Void
+    i = 0
+    while i < count
+      history.push(sample)
+      i = i + 1
+    end
+  end
+
+  pub def sample : Snapshot
+    t = @tick
+    @tick = @tick + 1_i64
+
+    # Smooth periodic waves so braille graphs look rich without randomness
+    wave1 = ((t % 24_i64).to_f64 / 24.0) * 6.283185
+    wave2 = ((t % 17_i64).to_f64 / 17.0) * 6.283185
+    spike = (t >= 70_i64 && t <= 76_i64) ? 42.0 : 0.0
+
+    base_cpu = 28.0 + sin_approx(wave1) * 14.0 + cos_approx(wave2) * 8.0 + spike
+    cpu_total = clamp_pct(base_cpu)
+    usr = cpu_total * 0.72
+    sys = cpu_total * 0.28
+    idle = clamp_pct(100.0 - cpu_total)
+
+    core_pcts = Array(Float64).new
+    c = 0
+    while c < 11
+      offset = (c * 7).to_f64
+      cv = clamp_pct(cpu_total + sin_approx(wave1 + offset * 0.35) * 18.0 - (c < 6 ? 6.0 : -8.0))
+      core_pcts.push(cv)
+      c = c + 1
+    end
+    p_pct = (core_pcts[6] + core_pcts[7] + core_pcts[8] + core_pcts[9] + core_pcts[10]) / 5.0
+    e_pct = (core_pcts[0] + core_pcts[1] + core_pcts[2] + core_pcts[3] + core_pcts[4] + core_pcts[5]) / 6.0
+
+    cpu = CpuMetrics.new(cpu_total, usr, sys, idle, 11, 5, 6, p_pct, e_pct, core_pcts)
+
+    gpu_util = clamp_pct(18.0 + sin_approx(wave2) * 12.0 + (spike * 0.45))
+    gpu_mem = (920_000_000_i64 + (t % 10_i64) * 18_000_000_i64).to_u64
+    gpu = GpuMetrics.new("Apple M3 Pro", gpu_util, gpu_util * 0.92, gpu_util * 0.85, gpu_mem, 2_684_354_560_u64, true)
+
+    bat = BatteryMetrics.new(84, false, 255, 9.2 + (spike * 0.08), true)
+
+    mem_total = 19_327_352_832_u64 # 18 GiB
+    mem_used = (11_400_000_000_i64 + (sin_approx(wave1 * 0.5) * 900_000_000.0).round.to_i64).to_u64
+    mem_active = (mem_used.to_f64 * 0.52).round.to_u64
+    mem_wired = (mem_used.to_f64 * 0.24).round.to_u64
+    mem_comp = mem_used - mem_active - mem_wired
+    mem_free = mem_total > mem_used ? mem_total - mem_used : 0_u64
+    mem = MemMetrics.new(mem_total, mem_used, mem_active, mem_wired, mem_comp, mem_free)
+
+    disk_total = 494_384_795_648_u64
+    disk_used = 248_000_000_000_u64
+    disk_free = disk_total - disk_used
+    d_read = 14_500_000.0 + sin_approx(wave2).abs * 28_000_000.0
+    d_write = 4_200_000.0 + cos_approx(wave1).abs * 12_000_000.0
+    disk = DiskMetrics.new(disk_total, disk_used, disk_free, d_read, d_write)
+
+    rx = 240_000.0 + sin_approx(wave1).abs * 1_400_000.0
+    tx = 85_000.0 + cos_approx(wave2).abs * 420_000.0
+    net = NetMetrics.new(rx, tx, 1_840_000_000_u64 + t.to_u64 * 240_000_u64, 620_000_000_u64 + t.to_u64 * 85_000_u64)
+
+    procs = build_demo_procs(t, wave1, wave2, spike)
+
+    Snapshot.new(
+      1_766_826_000_i64 + t,
+      390_840_i64 + t,
+      "macbook-pro.local",
+      "Apple M3 Pro",
+      1.84 + (spike * 0.04),
+      1.62,
+      1.41,
+      cpu,
+      mem,
+      disk,
+      net,
+      procs,
+      gpu,
+      bat
+    )
+  end
+end
+
+def build_demo_procs(t : Int64, w1 : Float64, w2 : Float64, spike : Float64) : Array(ProcInfo)
+  list = Array(ProcInfo).new
+  list.push(ProcInfo.new(1, "launchd", 0.4, 24_000_000_u64, 0_i64, 5, 420_000_000_000_u64, 0))
+  list.push(ProcInfo.new(142, "WindowServer", clamp_pct(9.5 + sin_approx(w2) * 3.0), 610_000_000_u64, 0_i64, 18, 910_000_000_000_u64, 1))
+  list.push(ProcInfo.new(412, "clang", clamp_pct(42.0 + sin_approx(w1) * 18.0 + spike), 890_000_000_u64, 12_500_000_i64, 8, 128_000_000_000_u64, 1))
+  list.push(ProcInfo.new(518, "node", clamp_pct(14.2 + cos_approx(w2) * 6.0), 420_000_000_u64, 4_200_000_i64, 14, 64_000_000_000_u64, 1))
+  list.push(ProcInfo.new(604, "postgres", clamp_pct(7.8 + sin_approx(w1).abs * 5.0), 1_180_000_000_u64, 0_i64, 11, 215_000_000_000_u64, 1))
+  list.push(ProcInfo.new(612, "postgres: worker", clamp_pct(4.1 + cos_approx(w1) * 2.5), 320_000_000_u64, 1_048_576_i64, 4, 48_000_000_000_u64, 604))
+  list.push(ProcInfo.new(720, "python3", clamp_pct(11.4 + sin_approx(w2) * 4.5), 310_000_000_u64, 2_097_152_i64, 6, 82_000_000_000_u64, 1))
+  list.push(ProcInfo.new(808, "nginx", clamp_pct(2.6 + cos_approx(w2).abs * 2.0), 48_000_000_u64, 0_i64, 4, 19_000_000_000_u64, 1))
+  list.push(ProcInfo.new(890, "redis-server", clamp_pct(1.9 + sin_approx(w1).abs * 1.4), 132_000_000_u64, 524_288_i64, 5, 31_000_000_000_u64, 1))
+  list.push(ProcInfo.new(915, "cargo", clamp_pct(6.2 + cos_approx(w1).abs * 4.0), 275_000_000_u64, -1_500_000_i64, 9, 53_000_000_000_u64, 412))
+  list.push(ProcInfo.new(1024, "dockerd", 3.1, 740_000_000_u64, 0_i64, 22, 144_000_000_000_u64, 1))
+  list.push(ProcInfo.new(1105, "nvim", 1.2, 68_000_000_u64, 0_i64, 3, 12_000_000_000_u64, 1200))
+  list.push(ProcInfo.new(1200, "zsh", 0.3, 18_000_000_u64, 0_i64, 1, 3_000_000_000_u64, 1))
+  list.push(ProcInfo.new(1310, "itop", 0.6, 15_400_000_u64, 0_i64, 1, 2_000_000_000_u64, 1200))
+  list.push(ProcInfo.new(1420, "gopls", 2.4, 345_000_000_u64, 3_145_728_i64, 16, 39_000_000_000_u64, 1105))
+  list.push(ProcInfo.new(1502, "git", 0.2, 14_000_000_u64, 0_i64, 1, 1_000_000_000_u64, 1200))
+  if (t % 6_i64) < 3_i64
+    list.push(ProcInfo.new(1600 + (t % 5_i64).to_i32, "pytest", 5.8, 92_000_000_u64, 4_000_000_i64, 2, 1_000_000_000_u64, 720))
+  end
+  list
+end
+
+def clamp_pct(v : Float64) : Float64
+  v < 0.0 ? 0.0 : (v > 100.0 ? 100.0 : v)
+end
+
+# Lightweight periodic wave approximations without pulling std/math.
+def sin_approx(x : Float64) : Float64
+  v = x
+  pi2 = 6.283185
+  while v > 3.141592
+    v = v - pi2
+  end
+  while v < -3.141592
+    v = v + pi2
+  end
+  s = v - (v * v * v) / 6.0 + (v * v * v * v * v) / 120.0
+  s > 1.0 ? 1.0 : (s < -1.0 ? -1.0 : s)
+end
+
+def cos_approx(x : Float64) : Float64
+  sin_approx(x + 1.570796)
+end
