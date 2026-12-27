@@ -2,6 +2,7 @@ module tests/core_test
 
 import src/core/snapshot::{CpuMetrics, DiskMetrics, MemMetrics, NetMetrics, ProcInfo, Snapshot, format_bytes, format_rate, format_signed_bytes, format_uptime}
 import src/core/history::{History, SORT_CPU, SORT_GROWTH, SORT_MEM, build_proc_tree, filter_procs, sort_procs}
+import src/ui/render::{UiState, build_frame, visible_len}
 
 def make_snap(ts : Int64, cpu_pct : Float64, mem_used : UInt64, procs : Array(ProcInfo) = Array(ProcInfo).new) : Snapshot
   cpu = CpuMetrics.new(cpu_pct, cpu_pct * 0.7, cpu_pct * 0.3, 100.0 - cpu_pct, 8)
@@ -26,7 +27,9 @@ end
 # Formatters
 assert_eq(format_bytes(512_u64), "512B", "bytes B")
 assert_eq(format_bytes(2048_u64), "2.0K", "bytes K")
+assert_eq(format_bytes(1048535_u64), "1.0M", "bytes K->M boundary")
 assert_eq(format_bytes(1048576_u64 * 5_u64), "5.0M", "bytes M")
+assert_eq(format_bytes(1073741824_u64 - 1024_u64), "1.0G", "bytes M->G boundary")
 assert_eq(format_signed_bytes(0_i64), "0B", "signed zero")
 assert_eq(format_signed_bytes(1024_i64), "+1.0K", "signed pos")
 assert_eq(format_signed_bytes(-2048_i64), "-2.0K", "signed neg")
@@ -116,5 +119,44 @@ if c_hist.samples[0].procs.size > 38
   raise "FAIL [compaction]: expected <= 38 procs in older frame, got #{c_hist.samples[0].procs.size}"
 end
 assert_eq_i32(c_hist.samples[1].procs.size, 100, "new latest kept full")
+
+# Cyclic process tree must not drop nodes
+cyc = Array(ProcInfo).new
+cyc.push(ProcInfo.new(10, "a", 1.0, 100_u64, 0_i64, 1, 0_u64, 20))
+cyc.push(ProcInfo.new(20, "b", 2.0, 100_u64, 0_i64, 1, 0_u64, 10))
+cyc_tree = build_proc_tree(cyc)
+assert_eq_i32(cyc_tree.size, 2, "cyclic tree keeps all nodes")
+
+# Deep process tree must cap indent instead of dropping nodes
+deep = Array(ProcInfo).new
+d = 0
+while d < 16
+  deep.push(ProcInfo.new(d + 1, "d#{d}", 1.0, 10_u64, 0_i64, 1, 0_u64, d))
+  d = d + 1
+end
+deep_tree = build_proc_tree(deep)
+assert_eq_i32(deep_tree.size, 16, "deep tree keeps all 16 nodes")
+
+# History edge cases
+empty_h = History.new(5)
+assert_eq_i32(empty_h.busiest_index, -1, "empty busiest index")
+if !empty_h.at(0).nil?
+  raise "FAIL [empty at]: expected nil"
+end
+
+# Escape handling in visible_len (malformed non-SGR escape must not swallow text)
+assert_eq_i32(visible_len("\e[31mhi\e[0m"), 2, "sgr visible_len")
+assert_eq_i32(visible_len("a\eXb"), 2, "lone escape visible_len")
+
+# Minimum size 60x18 frame with details pane must fit exact rows and cols
+min_h = History.new(5)
+min_snap = make_snap(1_i64, 25.0, 500_u64, t_procs)
+min_h.push(min_snap)
+min_st = UiState.new
+min_st.show_details = true
+min_lines = build_frame(min_snap, min_h, min_st, 18, 60)
+assert_eq_i32(min_lines.size, 18, "60x18 frame rows")
+assert_eq_i32(visible_len(min_lines[0]), 60, "60x18 top width")
+assert_eq_i32(visible_len(min_lines[17]), 60, "60x18 footer width")
 
 puts "core_test: all assertions passed!"

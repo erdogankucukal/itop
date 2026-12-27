@@ -211,9 +211,19 @@ pub def format_bytes(bytes : UInt64) : String
   if val >= gib
     format_one_decimal(val / gib) + "G"
   elsif val >= mib
-    format_one_decimal(val / mib) + "M"
+    scaled_m = ((val / mib) * 10.0).round.to_i64
+    if scaled_m >= 10240_i64
+      format_one_decimal(val / gib) + "G"
+    else
+      format_one_decimal(val / mib) + "M"
+    end
   elsif val >= kib
-    format_one_decimal(val / kib) + "K"
+    scaled_k = ((val / kib) * 10.0).round.to_i64
+    if scaled_k >= 10240_i64
+      format_one_decimal(val / mib) + "M"
+    else
+      format_one_decimal(val / kib) + "K"
+    end
   else
     "#{bytes}B"
   end

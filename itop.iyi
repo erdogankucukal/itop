@@ -132,16 +132,20 @@ def run_demo_once(size_arg : String = "") : Void
 end
 
 def run_interactive(demo_mode : Bool = false) : Void
-  collector = Collector.new
-  demo = DemoCollector.new
   history = History.new(3600)
   state = UiState.new
   renderer = DiffRenderer.new
+  collector = nil.as(Collector | ::Nil)
+  demo = nil.as(DemoCollector | ::Nil)
 
   if demo_mode
-    demo.prime(history, 140)
+    d = DemoCollector.new
+    d.prime(history, 140)
+    demo = d
   else
-    history.push(collector.sample)
+    c = Collector.new
+    history.push(c.sample)
+    collector = c
   end
 
   print("\e[?1049h\e[?25l")
@@ -156,9 +160,9 @@ def run_interactive(demo_mode : Bool = false) : Void
     while running
       now_ns = Time.monotonic.total_nanoseconds.to_u64
       if !state.paused && now_ns >= last_sample_ns + sample_interval_ns
-        if demo_mode
+        if !demo.nil?
           history.push(demo.sample)
-        else
+        elsif !collector.nil?
           history.push(collector.sample)
         end
         last_sample_ns = now_ns
@@ -277,26 +281,38 @@ def run_interactive(demo_mode : Bool = false) : Void
               state.show_details = false
             end
           elsif key == "x" || key == "X"
-            target = current_target(active_snap, state)
-            if !target.nil?
-              state.confirm_pid = target.pid
-              state.confirm_name = target.name
-              state.confirm_sig = SIGTERM
-              state.confirm_label = "SIGTERM"
+            if state.time_travel?
+              state.status_msg = "Exit time travel (b/Esc) to signal processes"
+            else
+              target = current_target(active_snap, state)
+              if !target.nil?
+                state.confirm_pid = target.pid
+                state.confirm_name = target.name
+                state.confirm_sig = SIGTERM
+                state.confirm_label = "SIGTERM"
+              end
             end
           elsif key == "s" || key == "S"
-            target = current_target(active_snap, state)
-            if !target.nil?
-              state.confirm_pid = target.pid
-              state.confirm_name = target.name
-              state.confirm_sig = SIGSTOP
-              state.confirm_label = "SIGSTOP"
+            if state.time_travel?
+              state.status_msg = "Exit time travel (b/Esc) to signal processes"
+            else
+              target = current_target(active_snap, state)
+              if !target.nil?
+                state.confirm_pid = target.pid
+                state.confirm_name = target.name
+                state.confirm_sig = SIGSTOP
+                state.confirm_label = "SIGSTOP"
+              end
             end
           elsif key == "r" || key == "R"
-            target = current_target(active_snap, state)
-            if !target.nil?
-              ok = send_signal(target.pid, SIGCONT)
-              state.status_msg = ok ? "Sent SIGCONT to PID #{target.pid} (#{target.name})" : "Failed SIGCONT on PID #{target.pid}"
+            if state.time_travel?
+              state.status_msg = "Exit time travel (b/Esc) to signal processes"
+            else
+              target = current_target(active_snap, state)
+              if !target.nil?
+                ok = send_signal(target.pid, SIGCONT)
+                state.status_msg = ok ? "Sent SIGCONT to PID #{target.pid} (#{target.name})" : "Failed SIGCONT on PID #{target.pid}"
+              end
             end
           elsif key == " "
             state.paused = !state.paused
@@ -331,16 +347,25 @@ def run_interactive(demo_mode : Bool = false) : Void
             state.tree_mode = false
             state.show_events = false
             state.search_title = ""
+            state.search_results = Array(ProcInfo).new
+            state.selected_idx = 0
+            state.selected_pid = -1
           elsif key == "m" || key == "M"
             state.sort_mode = SORT_MEM
             state.tree_mode = false
             state.show_events = false
             state.search_title = ""
+            state.search_results = Array(ProcInfo).new
+            state.selected_idx = 0
+            state.selected_pid = -1
           elsif key == "d" || key == "D"
             state.sort_mode = SORT_GROWTH
             state.tree_mode = false
             state.show_events = false
             state.search_title = ""
+            state.search_results = Array(ProcInfo).new
+            state.selected_idx = 0
+            state.selected_pid = -1
           elsif key == "/"
             state.filter_mode = true
             state.show_events = false

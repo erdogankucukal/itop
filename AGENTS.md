@@ -8,7 +8,7 @@ Build `itop`: a single-binary, low-overhead, `btop`-style terminal system monito
 - Live CPU, memory, disk, network, and process metrics (no `sudo` in v1)
 - 1-hour rolling history and time-travel (`b` jumps to the busiest spike)
 - Developer diagnostics (`:port` lookup, open file lookup, `d` memory-growth sort, `a` recent processes)
-- Diff-based terminal rendering via [`canermastan/itui`](https://github.com/canermastan/itui)
+- Diff-based rounded-box and braille terminal rendering using `std/term` (zero external dependencies)
 
 Reference inspiration: [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop).
 
@@ -23,9 +23,9 @@ Reference inspiration: [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop).
 
 | Directory | Responsibility | `@[Unsafe]` Allowed? |
 | --- | --- | --- |
-| `src/sys/` | macOS/Darwin bindings (`sysctl`, Mach `host_statistics64`, `host_processor_info`, `libproc`, `getifaddrs`, `statfs`, `IOKit`/`IOReport`) | Yes |
-| `src/core/` | Snapshot types, 1-hour ring buffer, peak detection, sorting/filtering, port & file query logic | No |
-| `src/ui/` | TUI layout, keybindings, diff-based frame rendering using `itui` | No |
+| `src/sys/` | macOS/Darwin bindings (`sysctl`, Mach `host_statistics64`, `host_processor_info`, `libproc`, `getifaddrs`, `statfs`, `IOKit`) | Yes |
+| `src/core/` | Snapshot types, 1-hour ring buffer, compaction, peak detection, sorting/filtering, tree, synthetic `--demo` data | No |
+| `src/ui/` | TUI layout, themes, keybindings, diff-based frame rendering using `std/term` | No |
 | `tests/` | Deterministic unit tests using synthetic snapshots | No |
 
 ## Rules for Agents
@@ -37,10 +37,15 @@ Reference inspiration: [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop).
 5. **Be honest about verification:** Only report builds, tests, binary sizes, and RAM/CPU measurements that you actually ran and observed.
 6. **Keep docs in sync:** Update `README.md` roadmap checkboxes and platform tables as milestones ship.
 
-## Planned Keybindings
+## Keybindings
 
-- `b` — Jump back in time to the busiest moment in the last hour (and toggle back to live)
-- `:3000` (or `:<port>`) — Show the process holding that port
-- `d` — Sort processes by memory growth (leak hunting)
-- `a` — Show recently started and exited processes
-- `q` — Quit
+- `↑` / `↓`, `j` / `k`, `PgUp` / `PgDn` — Move selection (pinned by PID)
+- `Enter` — Toggle details pane for selected process
+- `x` / `s` / `r` — `SIGTERM` (confirm) / `SIGSTOP` (confirm) / `SIGCONT` (blocked in time travel; self-kill refused)
+- `b` / `[` `]` / `{` `}` — Jump to peak / step `±5s` / `±60s` in history
+- `Space` — Pause / resume live sampling
+- `:` / `f` — Multi-line TCP port / open file lookup
+- `e` / `/` / `a` — Process tree / filter / recent `START`/`EXIT` events
+- `c` / `m` / `d` — Sort by CPU / Memory / Growth
+- `T` — Cycle themes (`itop`, `nord`, `gruvbox`, `dracula`, `gray`, `light`)
+- `Esc` / `q` — Close overlay or exit / quit

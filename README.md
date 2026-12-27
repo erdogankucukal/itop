@@ -16,7 +16,7 @@ Inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop). Zero external
 
 ## Measured Footprint (Apple M3 Pro, 120x36 PTY, 60s run)
 
-- **Binary size:** `442 KB` (`Mach-O 64-bit executable arm64`)
+- **Binary size:** `459 KB` (`Mach-O 64-bit executable arm64`)
 - **CPU usage:** `0.59%` avg (`0.0%`–`1.0%`)
 - **Memory (RSS):** `13.7–15.8 MB` over a 60s interactive session (with historical snapshot compaction)
 - **Open FDs:** `7` (steady, no leaks)
@@ -114,7 +114,8 @@ itop/
 │   │   └── darwin.iyi    # @[Unsafe] Mach, libproc, IOKit, sysctl, statfs, getifaddrs
 │   ├── core/
 │   │   ├── snapshot.iyi  # Pure snapshot & metric structs + formatters
-│   │   └── history.iyi   # 1-hour ring buffer, compaction, events, filter, sort, tree
+│   │   ├── history.iyi   # 1-hour ring buffer, compaction, events, filter, sort, tree
+│   │   └── demo.iyi      # Synthetic Apple Silicon data for --demo mode
 │   └── ui/
 │       ├── themes.iyi    # 6 wtop-inspired TrueColor themes
 │       └── render.iyi    # Safe diff-based rounded-box & braille renderer

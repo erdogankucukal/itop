@@ -257,8 +257,13 @@ def build_cpu_panel(
   border_color = (state.time_travel? || state.paused) ? theme.warn : theme.cpu
   bat_text = battery_note(snap.battery)
   note = if state.time_travel?
-           age_s = history.size - 1 - state.time_travel_idx
-           age_s = 0 if age_s < 0
+           latest_snap = history.latest
+           age_s = if !latest_snap.nil? && latest_snap.timestamp_s >= snap.timestamp_s
+                     latest_snap.timestamp_s - snap.timestamp_s
+                   else
+                     (history.size - 1 - state.time_travel_idx).to_i64
+                   end
+           age_s = 0_i64 if age_s < 0_i64
            "PAST -#{age_s}s"
          elsif state.paused
            "PAUSED"
@@ -512,17 +517,17 @@ def build_processes_panel(
 
   # 1. Multi-line :port / file lookup results overlay
   if state.has_search_results?
+    name_w = inner - 26
+    name_w = 12 if name_w < 12
     hdr = "#{BOLD}#{theme.dim}" +
           pad_left("PID", 7) + " " +
-          pad_right("PROGRAM", inner - 26) + " " +
+          pad_right("PROGRAM", name_w) + " " +
           pad_left("THR", 4) + " " +
           pad_left("MEM", 8) + "#{RESET}"
     body.push(hdr)
     if state.search_results.empty?
       body.push("#{theme.dim}No matching accessible processes found.#{RESET}")
     else
-      name_w = inner - 26
-      name_w = 12 if name_w < 12
       shown = 0
       while shown < tall - 1 && shown < state.search_results.size
         p = state.search_results[shown]
@@ -565,9 +570,9 @@ def build_processes_panel(
 
   # 3. Main process list (flat sorted OR ppid tree) + optional details pane
   filtered = filter_procs(snap.procs, state.filter_query)
-  detail_h = state.show_details ? 7 : 0
+  detail_h = state.show_details ? 5 : 0
   list_h = tall - 1 - detail_h
-  list_h = 3 if list_h < 3
+  list_h = 2 if list_h < 2
 
   name_w = inner - 36
   name_w = 12 if name_w < 12
@@ -897,16 +902,23 @@ def spread_line(left : String, right : String, width : Int32) : String
   left + repeat(" ", gap) + right
 end
 
-def visible_len(s : String) : Int32
+pub def visible_len(s : String) : Int32
   len = 0
   in_esc = false
+  saw_intro = false
   s.each_char do |ch|
     if in_esc
-      if ch == 'm'
+      if !saw_intro
+        saw_intro = true
+        if ch != '['
+          in_esc = false
+        end
+      elsif ch >= '@' && ch <= '~'
         in_esc = false
       end
     elsif ch == '\e'
       in_esc = true
+      saw_intro = false
     else
       len = len + 1
     end
@@ -914,7 +926,7 @@ def visible_len(s : String) : Int32
   len
 end
 
-def fit_cell(s : String, width : Int32) : String
+pub def fit_cell(s : String, width : Int32) : String
   return "" if width <= 0
   vlen = visible_len(s)
   if vlen == width
@@ -925,14 +937,21 @@ def fit_cell(s : String, width : Int32) : String
     out_s = ""
     vis = 0
     in_esc = false
+    saw_intro = false
     s.each_char do |ch|
       if in_esc
         out_s = out_s + ch.to_s
-        if ch == 'm'
+        if !saw_intro
+          saw_intro = true
+          if ch != '['
+            in_esc = false
+          end
+        elsif ch >= '@' && ch <= '~'
           in_esc = false
         end
       elsif ch == '\e'
         in_esc = true
+        saw_intro = false
         out_s = out_s + ch.to_s
       elsif vis < width
         out_s = out_s + ch.to_s

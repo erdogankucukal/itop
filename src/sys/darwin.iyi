@@ -48,6 +48,7 @@ lib LibC
   fun poll(fds : Void*, nfds : UInt64, timeout : Int32) : Int32
   fun read(fd : Int32, buf : Void*, count : UInt64) : Int64
   fun kill(pid : Int32, sig : Int32) : Int32
+  fun getpid : Int32
 end
 
 HOST_CPU_LOAD_INFO          =       3
@@ -82,14 +83,15 @@ pub class Collector
   @prev_sample_ns : UInt64
   @prev_proc_cpu : Hash(Int32, UInt64)
   @prev_proc_rss : Hash(Int32, UInt64)
-  @prev_rx_bytes : UInt64
-  @prev_tx_bytes : UInt64
+  @prev_if_rx : Hash(String, UInt64)
+  @prev_if_tx : Hash(String, UInt64)
   @rx_accum : UInt64
   @tx_accum : UInt64
   @has_prev_net : Bool
   @prev_disk_read : UInt64
   @prev_disk_write : UInt64
   @has_prev_disk : Bool
+  @host_port : UInt32
   @cpu_buf : UInt32*
   @mem_buf : UInt8*
   @disk_buf : UInt8*
@@ -120,14 +122,15 @@ pub class Collector
     @prev_sample_ns = 0_u64
     @prev_proc_cpu = Hash(Int32, UInt64).new
     @prev_proc_rss = Hash(Int32, UInt64).new
-    @prev_rx_bytes = 0_u64
-    @prev_tx_bytes = 0_u64
+    @prev_if_rx = Hash(String, UInt64).new
+    @prev_if_tx = Hash(String, UInt64).new
     @rx_accum = 0_u64
     @tx_accum = 0_u64
     @has_prev_net = false
     @prev_disk_read = 0_u64
     @prev_disk_write = 0_u64
     @has_prev_disk = false
+    @host_port = LibC.mach_host_self
     @max_pids = 4096
     @cpu_buf = Pointer(UInt32).malloc(4_u64)
     @mem_buf = Pointer(UInt8).malloc(416_u64)
@@ -182,7 +185,7 @@ pub class Collector
 
   def read_cpu : CpuMetrics
     count = HOST_CPU_LOAD_INFO_COUNT
-    rc = LibC.host_statistics(LibC.mach_host_self, HOST_CPU_LOAD_INFO, @cpu_buf.as(Void*), pointerof(count))
+    rc = LibC.host_statistics(@host_port, HOST_CPU_LOAD_INFO, @cpu_buf.as(Void*), pointerof(count))
     if rc != 0
       return CpuMetrics.new(0.0, 0.0, 0.0, 100.0, @cpu_count, @p_core_count, @e_core_count)
     end
@@ -232,7 +235,7 @@ pub class Collector
     num_cpu = 0_u32
     info_ptr = Pointer(Int32).new(0_u64)
     info_cnt = 0_u32
-    kr = LibC.host_processor_info(LibC.mach_host_self, PROCESSOR_CPU_LOAD_INFO, pointerof(num_cpu), pointerof(info_ptr), pointerof(info_cnt))
+    kr = LibC.host_processor_info(@host_port, PROCESSOR_CPU_LOAD_INFO, pointerof(num_cpu), pointerof(info_ptr), pointerof(info_cnt))
     return pcts if kr != 0 || info_ptr.address == 0_u64 || num_cpu == 0_u32
     defer LibC.vm_deallocate(LibC.mach_task_self, info_ptr.address, info_cnt.to_u64 * 4_u64)
 
@@ -302,20 +305,20 @@ pub class Collector
 
   def read_mem : MemMetrics
     count = HOST_VM_INFO64_COUNT
-    rc = LibC.host_statistics64(LibC.mach_host_self, HOST_VM_INFO64, @mem_buf.as(Void*), pointerof(count))
+    rc = LibC.host_statistics64(@host_port, HOST_VM_INFO64, @mem_buf.as(Void*), pointerof(count))
     if rc != 0
       return MemMetrics.new(@mem_total, 0_u64, 0_u64, 0_u64, 0_u64, @mem_total)
     end
     free_pages = read_u32(@mem_buf, 0).to_u64
     active_pages = read_u32(@mem_buf, 4).to_u64
     wired_pages = read_u32(@mem_buf, 12).to_u64
-    spec_pages = read_u32(@mem_buf, 92).to_u64
     comp_pages = read_u32(@mem_buf, 128).to_u64
 
     active_b = active_pages * @page_size
     wired_b = wired_pages * @page_size
     comp_b = comp_pages * @page_size
-    free_b = (free_pages + spec_pages) * @page_size
+    # Per vm_statistics.h, speculative_count is already included in free_count.
+    free_b = free_pages * @page_size
     used_b = active_b + wired_b + comp_b
     used_b = @mem_total if @mem_total > 0_u64 && used_b > @mem_total
 
@@ -411,22 +414,44 @@ pub class Collector
   def read_net(elapsed_ns : UInt64) : NetMetrics
     head = Pointer(UInt8).new(0_u64)
     if LibC.getifaddrs(pointerof(head)) != 0 || head.address == 0_u64
-      return NetMetrics.new(0.0, 0.0, 0_u64, 0_u64)
+      return NetMetrics.new(0.0, 0.0, @rx_accum, @tx_accum)
     end
     defer LibC.freeifaddrs(head)
 
-    rx_total = 0_u64
-    tx_total = 0_u64
+    curr_rx = Hash(String, UInt64).new
+    curr_tx = Hash(String, UInt64).new
+    drx_sum = 0_u64
+    dtx_sum = 0_u64
+    init_rx = 0_u64
+    init_tx = 0_u64
+
     curr = head
     while curr.address != 0_u64
+      name_ptr = read_ptr(curr, 8)
       flags = read_u32(curr, 16)
       addr = read_ptr(curr, 24)
       data = read_ptr(curr, 48)
-      if addr.address != 0_u64 && data.address != 0_u64
+      if name_ptr.address != 0_u64 && addr.address != 0_u64 && data.address != 0_u64
         fam = addr[1]
         if fam == AF_LINK && (flags & IFF_UP) != 0_u32 && (flags & IFF_LOOPBACK) == 0_u32
-          rx_total = rx_total + read_u32(data, 40).to_u64
-          tx_total = tx_total + read_u32(data, 44).to_u64
+          if_name = read_cstr(name_ptr, 32)
+          if !if_name.empty?
+            rx = read_u32(data, 40).to_u64
+            tx = read_u32(data, 44).to_u64
+            curr_rx[if_name] = rx
+            curr_tx[if_name] = tx
+            if !@has_prev_net
+              init_rx = init_rx + rx
+              init_tx = init_tx + tx
+            elsif @prev_if_rx.has_key?(if_name)
+              prx = @prev_if_rx[if_name]
+              ptx = @prev_if_tx[if_name]
+              drx = rx >= prx ? rx - prx : ((0x100000000_u64 - prx) + rx)
+              dtx = tx >= ptx ? tx - ptx : ((0x100000000_u64 - ptx) + tx)
+              drx_sum = drx_sum + drx
+              dtx_sum = dtx_sum + dtx
+            end
+          end
         end
       end
       curr = read_ptr(curr, 0)
@@ -434,25 +459,23 @@ pub class Collector
 
     rx_rate = 0.0
     tx_rate = 0.0
-    if @has_prev_net
-      drx = rx_total >= @prev_rx_bytes ? rx_total - @prev_rx_bytes : ((0x100000000_u64 - @prev_rx_bytes) + rx_total)
-      dtx = tx_total >= @prev_tx_bytes ? tx_total - @prev_tx_bytes : ((0x100000000_u64 - @prev_tx_bytes) + tx_total)
-      @rx_accum = @rx_accum + drx
-      @tx_accum = @tx_accum + dtx
+    if !@has_prev_net
+      @rx_accum = init_rx
+      @tx_accum = init_tx
+      @has_prev_net = true
+    else
+      @rx_accum = @rx_accum + drx_sum
+      @tx_accum = @tx_accum + dtx_sum
       if elapsed_ns > 0_u64
         secs = elapsed_ns.to_f64 / 1_000_000_000.0
         if secs > 0.0
-          rx_rate = drx.to_f64 / secs
-          tx_rate = dtx.to_f64 / secs
+          rx_rate = drx_sum.to_f64 / secs
+          tx_rate = dtx_sum.to_f64 / secs
         end
       end
-    else
-      @rx_accum = rx_total
-      @tx_accum = tx_total
     end
-    @prev_rx_bytes = rx_total
-    @prev_tx_bytes = tx_total
-    @has_prev_net = true
+    @prev_if_rx = curr_rx
+    @prev_if_tx = curr_tx
 
     NetMetrics.new(rx_rate, tx_rate, @rx_accum, @tx_accum)
   end
@@ -488,6 +511,7 @@ pub class Collector
     return list if bytes_used <= 0
 
     count = bytes_used // 4
+    count = @max_pids if count > @max_pids
     new_cpu = Hash(Int32, UInt64).new
     new_rss = Hash(Int32, UInt64).new
 
@@ -666,12 +690,13 @@ pub def sleep_ms(ms : Int32) : Void
 end
 
 # Sends a POSIX signal to a process (macOS: SIGTERM=15, SIGSTOP=17, SIGCONT=19).
+# Refuses kernel/launchd (PID <= 1), negative process groups, and self-kill.
 pub def send_signal(pid : Int32, sig : Int32) : Bool
-  return false if pid <= 1
+  return false if pid <= 1 || pid == LibC.getpid
   LibC.kill(pid, sig) == 0
 end
 
-# Waits up to timeout_ms for a keypress (decodes arrow keys & PgUp/PgDn).
+# Waits up to timeout_ms for a keypress (consumes full CSI sequences cleanly).
 pub def read_key(timeout_ms : Int32) : String | ::Nil
   pfd = Pointer(UInt8).malloc(8_u64)
   write_i32(pfd, 0, 0)     # STDIN_FILENO = 0
@@ -684,34 +709,46 @@ pub def read_key(timeout_ms : Int32) : String | ::Nil
   return nil if n <= 0_i64
   first = buf[0]
   if first == 27_u8
-    # Peek quickly for escape sequence (e.g. \e[A arrow key)
     rc2 = LibC.poll(pfd.as(Void*), 1_u64, 25)
     return "\e" if rc2 <= 0
     n2 = LibC.read(0, buf.as(Void*), 1_u64)
     return "\e" if n2 <= 0_i64
     if buf[0] == '['.ord.to_u8
-      rc3 = LibC.poll(pfd.as(Void*), 1_u64, 25)
-      return "\e" if rc3 <= 0
-      n3 = LibC.read(0, buf.as(Void*), 1_u64)
-      return "\e" if n3 <= 0_i64
-      ch3 = buf[0]
-      if ch3 == 'A'.ord.to_u8
+      # Consume parameter/intermediate bytes (0x20..0x3F) until final byte (0x40..0x7E)
+      params = ""
+      final_byte = 0_u8
+      steps = 0
+      while steps < 16
+        rc3 = LibC.poll(pfd.as(Void*), 1_u64, 20)
+        break if rc3 <= 0
+        n3 = LibC.read(0, buf.as(Void*), 1_u64)
+        break if n3 <= 0_i64
+        b = buf[0]
+        if b >= 0x40_u8 && b <= 0x7E_u8
+          final_byte = b
+          break
+        elsif b >= 0x20_u8 && b <= 0x3F_u8
+          params = params + b.chr.to_s
+        else
+          break
+        end
+        steps = steps + 1
+      end
+      if final_byte == 'A'.ord.to_u8 && params.empty?
         return "UP"
-      elsif ch3 == 'B'.ord.to_u8
+      elsif final_byte == 'B'.ord.to_u8 && params.empty?
         return "DOWN"
-      elsif ch3 == 'C'.ord.to_u8
+      elsif final_byte == 'C'.ord.to_u8 && params.empty?
         return "RIGHT"
-      elsif ch3 == 'D'.ord.to_u8
+      elsif final_byte == 'D'.ord.to_u8 && params.empty?
         return "LEFT"
-      elsif ch3 == '5'.ord.to_u8
-        LibC.poll(pfd.as(Void*), 1_u64, 15)
-        LibC.read(0, buf.as(Void*), 1_u64)
+      elsif final_byte == '~'.ord.to_u8 && params == "5"
         return "PGUP"
-      elsif ch3 == '6'.ord.to_u8
-        LibC.poll(pfd.as(Void*), 1_u64, 15)
-        LibC.read(0, buf.as(Void*), 1_u64)
+      elsif final_byte == '~'.ord.to_u8 && params == "6"
         return "PGDN"
       end
+      # Discard unknown/modified CSI sequences instead of leaking trailing bytes
+      return nil
     end
     return "\e"
   end

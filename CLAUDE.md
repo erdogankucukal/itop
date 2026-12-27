@@ -4,10 +4,10 @@ Guidance for Claude Code when working in `itop`.
 
 ## Project Overview
 
-`itop` is a lightweight, `btop`-style terminal system monitor for **macOS** written in [**iyi**](https://iyi.dev/), inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop) and using [`canermastan/itui`](https://github.com/canermastan/itui) for the terminal UI.
+`itop` is a lightweight, `btop`-style terminal system monitor for **macOS** written in [**iyi**](https://iyi.dev/), inspired by [`sdogruyol/wtop`](https://github.com/sdogruyol/wtop), using `std/term` and a safe custom diff-based renderer (zero external dependencies).
 
 Target platform: **macOS on Apple Silicon (`arm64`)**.
-Current state: Working **v0.4** built with `iyi 0.22.0` (`bin/itop`, `442 KB` Mach-O arm64 binary, zero external dependencies, zero `sudo`). Uses `std/term` + a safe diff-based rounded-box & braille TrueColor renderer in `src/ui/render.iyi` with 6 themes in `src/ui/themes.iyi`.
+Current state: Working **v0.4** built with `iyi 0.22.0` (`bin/itop`, `459 KB` Mach-O arm64 binary, zero external dependencies, zero `sudo`). Uses `std/term` + a safe diff-based rounded-box & braille TrueColor renderer in `src/ui/render.iyi` with 6 themes in `src/ui/themes.iyi`.
 
 ## Core Design Principles
 
@@ -23,6 +23,7 @@ Current state: Working **v0.4** built with `iyi 0.22.0` (`bin/itop`, `442 KB` Ma
 - `src/sys/darwin.iyi` — macOS data collectors (`@[Unsafe]` allowed here only)
 - `src/core/snapshot.iyi` — Snapshot & metric structs + formatters
 - `src/core/history.iyi` — 1-hour ring buffer with compaction, `START`/`EXIT` events, filter, sort, tree
+- `src/core/demo.iyi` — Synthetic Apple Silicon data generator for `--demo` mode
 - `src/ui/themes.iyi` — 6 `wtop`-inspired TrueColor themes
 - `src/ui/render.iyi` — Safe diff-based rounded-box & braille renderer
 - `tests/core_test.iyi` — Deterministic unit tests against synthetic snapshots

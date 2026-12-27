@@ -256,10 +256,22 @@ pub def build_proc_tree(procs : Array(ProcInfo)) : Array(TreeRow)
   end
 
   rows = Array(TreeRow).new
+  visited = Hash(Int32, Bool).new
   sorted_roots = sort_procs(roots, SORT_CPU)
   i = 0
   while i < sorted_roots.size
-    append_tree_node(rows, children, sorted_roots[i], "", true, true, 0)
+    append_tree_node(rows, children, visited, sorted_roots[i], "", true, true, 0)
+    i = i + 1
+  end
+
+  # Emit any cyclic/unreachable nodes as fallback roots so no process is dropped.
+  sorted_all = sort_procs(procs, SORT_CPU)
+  i = 0
+  while i < sorted_all.size
+    p = sorted_all[i]
+    if !visited.has_key?(p.pid)
+      append_tree_node(rows, children, visited, p, "", true, true, 0)
+    end
     i = i + 1
   end
   rows
@@ -268,13 +280,16 @@ end
 def append_tree_node(
   rows : Array(TreeRow),
   children : Hash(Int32, Array(ProcInfo)),
+  visited : Hash(Int32, Bool),
   node : ProcInfo,
   indent : String,
   is_last : Bool,
   is_root : Bool,
   depth : Int32,
 ) : Void
-  return if depth > 12
+  return if visited.has_key?(node.pid)
+  visited[node.pid] = true
+
   prefix = if is_root
              ""
            else
@@ -283,14 +298,17 @@ def append_tree_node(
   rows.push(TreeRow.new(node, prefix))
   return if !children.has_key?(node.pid)
   kids = sort_procs(children[node.pid], SORT_CPU)
+  # Cap indentation depth instead of dropping deep descendants.
   next_indent = if is_root
                   ""
+                elsif depth >= 12
+                  indent
                 else
                   indent + (is_last ? "  " : "│ ")
                 end
   i = 0
   while i < kids.size
-    append_tree_node(rows, children, kids[i], next_indent, i == kids.size - 1, false, depth + 1)
+    append_tree_node(rows, children, visited, kids[i], next_indent, i == kids.size - 1, false, depth + 1)
     i = i + 1
   end
 end
