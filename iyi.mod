@@ -1,2 +1,1 @@
-# `iyi get example.com/someone/lib` adds a dependency here.
-module itop
+module github.com/erdogankucukal/itop
